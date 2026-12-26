@@ -27,7 +27,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from pypdf import PdfReader
 
-from . import ocr
+from . import analysis, classify, ocr
 from .contracts import Color, DetectedBlock, PageBox, Rect
 
 log = logging.getLogger(__name__)
@@ -390,10 +390,12 @@ def detect_blocks(
     blocks: list[DetectedBlock] = []
     warnings: list[str] = []
     used: set[str] = set()
+    page_heights: list[float] = []
     try:
         for pidx in range(len(doc)):
             page = doc[pidx]
             pw, ph = page.get_size()
+            page_heights.append(ph)
             page_area = max(pw * ph, 1.0)
             fonts_here = page_fonts[pidx] if pidx < len(page_fonts) else []
             single_font = fonts_here[0] if len(fonts_here) == 1 else None
@@ -546,6 +548,13 @@ def detect_blocks(
         for b in blocks:
             if b.origin_rect is None:
                 b.origin_rect = b.rect
+        # Content-role classification: assign each block its print purpose (editable field vs protected
+        # brand vs a text block's own baked stencil/shadow), and drop stencil/shadow "image" blocks.
+        try:
+            structure = analysis.analyze_structure(pdf_bytes)
+            blocks = classify.classify_document(blocks, structure, page_heights)
+        except Exception:
+            log.exception("content-role classification failed; keeping raw detection")
         return blocks, warnings
     finally:
         doc.close()

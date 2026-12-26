@@ -11,7 +11,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 DocStatus = Literal["uploaded", "ingesting", "detecting", "ready", "failed"]
-ExportStatus = Literal["queued", "running", "ready", "failed"]
+ExportStatus = Literal["queued", "running", "ready", "failed", "blocked"]
 BlockKind = Literal["text", "image"]
 Fitting = Literal["asis", "shrink", "cutoff"]
 Align = Literal["left", "center", "right", "justify"]
@@ -25,7 +25,23 @@ BlockSource = Literal["vector", "ocr"]  # how the block's text was found: live P
 #   idml_frame    — an IDML text frame; excluded at re-render time
 #   manual        — cannot be cleaned safely; flagged for manual review / clean-background input
 TextClass = Literal[
-    "vector_text", "clipping_text", "outlined_text", "raster_text", "hybrid_text", "idml_frame", "manual"
+    "vector_text", "clipping_text", "outlined_text", "raster_text", "hybrid_text", "idml_frame",
+    "form_text", "manual"
+]
+# What the content is *for* (its print purpose), decided by classify.py from several signals. This is
+# orthogonal to ``text_class`` (which says how the pixels/ops are structured): the role decides whether a
+# block is an editable OPS field, a protected logo kept in the artwork, a shadow removed with its parent,
+# or something that needs a human. ``manual_review`` means the classifier was not confident enough.
+ContentRole = Literal[
+    "dynamic_text",    # a customer-editable text field → OPS block, placeholder cleaned
+    "dynamic_image",   # a customer-replaceable picture → OPS image block
+    "static_text",     # fixed text kept as-is (not a field, not branding)
+    "brand_wordmark",  # a brand name set as a wordmark → protected, preserved, not editable
+    "logo",            # a logo mark → protected, preserved, not editable
+    "text_shadow",     # a drop-shadow/stencil rendering of a text block → removed with its parent
+    "decoration",      # decorative artwork → preserved
+    "background",      # full-bleed background artwork → preserved
+    "manual_review",   # classifier not confident → needs a human before export
 ]
 
 
@@ -51,6 +67,7 @@ class ProtectedRegion(BaseModel):
     rect: Rect
     kind: str = "artwork"   # artwork|logo|image|face|manual — informational
     reason: str = ""
+    block_id: Optional[str] = None  # the block this region was seeded from (so overrides can recompute it)
 
 
 class PageBox(BaseModel):
@@ -86,6 +103,15 @@ class DetectedBlock(BaseModel):
     # so it never shifts where the original placeholder is removed. None ⇒ not yet set (treat as == rect).
     origin_rect: Optional[Rect] = None
     text_class: Optional[TextClass] = None  # structural class decided by analysis.classify_block
+    # Print purpose decided by classify.py (orthogonal to text_class). Drives editability/protection.
+    content_role: Optional[ContentRole] = None
+    role_confidence: float = 0.0            # 0..1 confidence in content_role (low ⇒ requires_review)
+    protected: bool = False                 # artwork that must be preserved (logo/brand) — never cleaned
+    editable: bool = True                   # exposed to OPS as a customer-editable field
+    # The role the detector/classifier assigned, before any manual override. Lets the UI "reset to
+    # detected role" and lets re-exports start from the detector's decision, not a prior override.
+    detected_role: Optional[ContentRole] = None
+    role_overridden: bool = False           # a human changed content_role away from detected_role
     issues: list[str] = Field(default_factory=list)
     cleanup: Optional[str] = None  # cleanup method the export applied: remove|inpaint|clean_bg|flag|none
     cleanup_confidence: float = 1.0        # 0..1 confidence the cleanup was clean (low ⇒ review)
@@ -114,6 +140,10 @@ class Document(BaseModel):
     pages: list[PageBox] = Field(default_factory=list)
     blocks: list[DetectedBlock] = Field(default_factory=list)
     previews: list[PagePreview] = Field(default_factory=list)
+    # Extra render variants for the staff before/after comparison view, keyed by variant name
+    # ("cleaned" = the substrate after placeholder removal/repair; "personalized" = blocks injected).
+    # "original" is served from ``previews``. Populated by the export task.
+    variant_previews: dict[str, list[PagePreview]] = Field(default_factory=dict)
     # Artwork that must never be inpainted (logos, vehicles, faces, brand art), in PDF points, top-left
     # origin, keyed by page via ``page``. A cleanup mask that touches one of these forces manual review.
     protected_regions: list["ProtectedRegion"] = Field(default_factory=list)
@@ -132,9 +162,20 @@ class FontAsset(BaseModel):
     units_per_em: int = 0
 
 
+class BlockedBlock(BaseModel):
+    """One block that stops the export: a cleanup/classification that a human must resolve first."""
+
+    block_id: str
+    name: str
+    reasons: list[str] = Field(default_factory=list)
+
+
 class ExportJob(BaseModel):
     id: str
     document_id: str
     status: ExportStatus = "queued"
     result_key: Optional[str] = None  # the OPS zip
     error: Optional[str] = None
+    # Set when status == "blocked": the unresolved blocks that stopped the export (never injected over a
+    # placeholder that is still visible — S2). The UI lists these so staff can fix/reclassify, then retry.
+    blocked: list[BlockedBlock] = Field(default_factory=list)

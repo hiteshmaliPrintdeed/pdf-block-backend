@@ -106,7 +106,7 @@ class ClipGroup:
 @dataclass
 class ImagePaint:
     page: int
-    path: Path
+    path: Path            # container invocation path; path[1] is the page-level step when inside a form
     op_index: int         # the Do op index within its container
     name: str             # XObject resource name (e.g. "/Im0")
     objgen: tuple         # (objid, gen) of the image stream, for identity/dedup
@@ -115,6 +115,20 @@ class ImagePaint:
     colorspace: str       # "DeviceCMYK" | "DeviceRGB" | "DeviceGray" | "ICCBased:N" | other
     width: int
     height: int
+    # — stencil / text-effect signals (set at _do time), used by the form-stencil association —
+    bpc: int = 0               # /BitsPerComponent (1 ⇒ a stencil, not a photo)
+    image_mask: bool = False   # /ImageMask true
+    has_smask: bool = False    # carries a soft mask (drop-shadow signature)
+    indexed: bool = False      # Indexed colour space (1-bit stencils are usually Indexed)
+    in_form: bool = False      # painted inside a Form XObject (path has a ("form", …) step)
+    # — set after the full walk by _annotate_forms —
+    page_do_index: Optional[int] = None  # op index of the page-level `Do /FmN` that introduces its form
+    form_solo: bool = False    # the page-level form subtree paints ONLY this image and no visible glyphs
+
+    @property
+    def is_stencil(self) -> bool:
+        """A 1-bit / ImageMask / Indexed image — a text stencil, never a continuous-tone photo."""
+        return self.image_mask or self.bpc == 1 or self.indexed
 
 
 @dataclass
@@ -538,10 +552,20 @@ class _Walker:
                 w = int(xobj.get("/Width", 0)); h = int(xobj.get("/Height", 0))
             except Exception:
                 w = h = 0
+            try:
+                bpc = int(xobj.get("/BitsPerComponent", 0))
+            except Exception:
+                bpc = 0
+            image_mask = bool(xobj.get("/ImageMask", False))
+            has_smask = xobj.get("/SMask") is not None
+            cs_name = _colorspace_name(xobj)
             self.st.image_paints.append(ImagePaint(
                 page=page_index, path=path, op_index=op_index, name=name, objgen=objgen, ctm=ctm,
                 device_rect=(min(xs), min(ys), max(xs), max(ys)),
-                colorspace=_colorspace_name(xobj), width=w, height=h))
+                colorspace=cs_name, width=w, height=h,
+                bpc=bpc, image_mask=image_mask, has_smask=has_smask,
+                indexed=cs_name.startswith("Indexed"),
+                in_form=any(step[0] == "form" for step in path[1:])))
             if group_stack:
                 group_stack[-1]["paints"].append(op_index)
                 group_stack[-1]["images"].append(name)
@@ -562,6 +586,40 @@ class _Walker:
                       seen_objgens | {objgen})
 
 
+def _page_do_step(path: Path):
+    """The page-level form step on a container path — ``("form", objgen, do_index)`` where ``do_index``
+    is the ``Do`` op index in the PAGE content stream — or None if the path is not inside a form.
+    path[0] is ("page", pidx); path[1], when present and a form step, is that page-level Do."""
+    if len(path) >= 2 and path[1][0] == "form":
+        return path[1]
+    return None
+
+
+def _annotate_forms(st: Structure) -> None:
+    """After the walk, mark each form-nested image paint with the page-level ``Do`` op index that
+    introduces its form, and whether that whole form subtree is 'solo' — it paints exactly this one
+    image and contains no visible glyphs and no other image. Only a solo form is safe to remove by
+    dropping its page-level ``Do`` (S1: never drop a form that also holds unrelated artwork)."""
+    # group everything drawn under each page-level form Do, keyed by (page, page_do_step)
+    imgs_under: dict[tuple, list[ImagePaint]] = {}
+    visible_glyphs_under: dict[tuple, int] = {}
+    for ip in st.image_paints:
+        step = _page_do_step(ip.path)
+        if step is not None:
+            imgs_under.setdefault((ip.page, step), []).append(ip)
+    for g in st.glyph_runs:
+        step = _page_do_step(g.path)
+        if step is not None and g.tr not in (3, 7):  # 3/7 = invisible: not visible artwork
+            visible_glyphs_under[(g.page, step)] = visible_glyphs_under.get((g.page, step), 0) + 1
+    for ip in st.image_paints:
+        step = _page_do_step(ip.path)
+        if step is None:
+            continue
+        ip.page_do_index = step[2]
+        key = (ip.page, step)
+        ip.form_solo = (len(imgs_under.get(key, [])) == 1 and visible_glyphs_under.get(key, 0) == 0)
+
+
 def analyze_structure(pdf_bytes: bytes) -> Structure:
     """Parse every page (and nested forms) into a :class:`Structure`."""
     import io
@@ -573,6 +631,7 @@ def analyze_structure(pdf_bytes: bytes) -> Structure:
             resources = page.obj.get("/Resources")
             walker = _Walker(pdf, st, resources)
             walker.walk(pidx, page, resources, (("page", pidx),), _IDENTITY, 0, frozenset())
+        _annotate_forms(st)
         return st
     finally:
         pdf.close()
@@ -616,6 +675,39 @@ def glyphs_in_block(structure: Structure, block, page_height: float, pad: float 
     return out
 
 
+def _containment(inner: tuple, outer: tuple) -> float:
+    """Fraction of ``inner``'s area that lies inside ``outer`` (0..1)."""
+    area = max(0.0, inner[2] - inner[0]) * max(0.0, inner[3] - inner[1])
+    if area <= 0:
+        return 0.0
+    return _rect_overlap(inner, outer) / area
+
+
+def form_stencil_for_block(structure: Structure, block, page_height: float, min_overlap: float = 0.55):
+    """The solo-form stencil ImagePaint that renders this text block, or None.
+
+    Multi-signal (S1 — never bbox alone): the image must be (1) a stencil, not a photo
+    (ImageMask / 1-bit / Indexed), (2) painted inside a Form whose whole subtree is solo (only this
+    image, no visible glyphs, no other artwork — so dropping its page-level ``Do`` removes nothing
+    else), and (3) geometrically aligned with the block (its placement mostly covers the block rect, or
+    vice-versa — a drop shadow is offset, so overlap, not exact match, is required). A real photograph
+    behind text is continuous-tone (fails 1) or shares its form with other art (fails 2), so it is never
+    taken for a stencil. Returns the ImagePaint (its ``page_do_index`` is the op to drop)."""
+    rect_dev = block_rect_dev(block, page_height)
+    best = None
+    best_ov = min_overlap
+    for ip in structure.image_paints:
+        if ip.page != block.page or not ip.in_form:
+            continue
+        if not (ip.is_stencil and ip.form_solo and ip.page_do_index is not None):
+            continue
+        ov = max(_containment(ip.device_rect, rect_dev), _containment(rect_dev, ip.device_rect))
+        if ov >= best_ov:
+            best_ov = ov
+            best = ip
+    return best
+
+
 def classify_block(structure: Structure, block, page_height: float) -> str:
     """Decide the structural cleanup class for one block from the analyzed structure.
 
@@ -626,6 +718,12 @@ def classify_block(structure: Structure, block, page_height: float) -> str:
     - otherwise ``manual`` (nothing safe to do automatically)
     Hybrid is confirmed later (after structural removal still leaves baked pixels).
     """
+    # A text block rendered by a dedicated solo-form stencil (drop-shadowed baked text): removable by
+    # dropping the form's page-level Do op — lossless, no inpaint. Checked first since such a block's own
+    # visible pixels are the stencil, not live glyphs (its paired overlay text is usually invisible).
+    if form_stencil_for_block(structure, block, page_height) is not None:
+        return "form_text"
+
     if getattr(block, "source", "vector") == "ocr":
         rect_dev = block_rect_dev(block, page_height)
         return "raster_text" if structure.image_covering(block.page, rect_dev) else "manual"

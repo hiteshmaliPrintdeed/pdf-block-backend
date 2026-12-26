@@ -10,11 +10,19 @@ Improvement 3/5):
    (white glyphs on black, all paint/clip suppressed) with pypdfium2, giving exact letter shapes at the
    image's resolution. Where no vector glyphs exist (pure raster_text) we fall back to colour-distance
    segmentation of the baked ink against its local background (tier 3). Never the OCR rectangle itself.
-2. The mask is mapped into the covering image's pixels through the inverse placement matrix, dilated
-   resolution-awarely for anti-aliasing, and clipped out of any protected region (Improvement 4).
-3. One decode / inpaint / encode **per covering image**, accumulating every block's mask (Improvement 5),
-   with per-channel ``cv2.INPAINT_TELEA`` and ``cv2.INPAINT_NS`` and the lower-residual result kept.
-4. The edited image is written back losslessly via :mod:`imageio`; a shared image object is cloned so
+2. The mask is mapped into the covering image's pixels through the inverse placement matrix, then grown
+   only into the connected low-contrast anti-aliasing / drop-shadow ring around each stroke — bounded,
+   so it never balloons into the background gradient (D-1) — and clipped out of any protected region.
+3. One decode / encode **per covering image**, but each block's hole is reconstructed and gated
+   independently. The fill is chosen by local background type (D-2): a harmonic (Laplace) solve for
+   smooth / gradient backgrounds (sky) so a gradient passes straight through with no isotropic blob, and
+   an edge-aware Navier–Stokes fill for textured / strong-edge backgrounds (road markings, car edges).
+   One consistent algorithm runs across all CMYK channels, so no colour is invented.
+4. A quality gate (D-3) accepts a region only if no residual ink survives, no straight patch seam was
+   introduced, and surrounding structure continues through the hole (a blurred edge or flattened
+   gradient is rejected even when the result has low variance). Rejected regions keep their original
+   pixels and are routed to manual review instead of shipping a smudge.
+5. The edited image is written back losslessly via :mod:`imageio`; a shared image object is cloned so
    only this placement changes (Improvement 8).
 
 Returns, per block, whether it was repaired and a confidence, so the orchestrator can flag low-quality
@@ -244,46 +252,239 @@ def _has_residual(arr: np.ndarray, mask: np.ndarray, min_contrast: float = 16.0)
     return diff >= min_contrast
 
 
+def _ellipse(px: int):
+    px = max(0, int(px))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
+
+
 def _dilate(mask: np.ndarray, px: int) -> np.ndarray:
     if px <= 0 or not _HAVE_CV2:
         return mask
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
-    return cv2.dilate(mask, k)
+    return cv2.dilate(mask, _ellipse(px))
 
 
-def _inpaint_channels(arr: np.ndarray, mask: np.ndarray, radius: int) -> np.ndarray:
-    """Inpaint every channel with ONE algorithm (TELEA or NS), chosen once for the whole region.
+# ── halo/shadow-aware mask growth (improvement D-1) ─────────────────────────
+# Rather than one large fixed dilation (which balloons a thin stroke's mask into the surrounding
+# gradient), grow the glyph mask only into the *connected* low-contrast ring of anti-aliasing /
+# drop-shadow pixels around each stroke, bounded to a few pixels so it never crosses into real artwork.
+_HALO_SAFETY_DILATE = 1    # px of unconditional dilation for sub-pixel anti-aliasing before ring growth
+_HALO_MAX_GROW = 6         # max px the connected halo ring may extend beyond the glyph mask (hard bound)
+_HALO_REL_THRESH = 0.22    # a neighbour joins the halo when its ink-distance ≥ this fraction of the stroke's
 
-    The algorithm must be the same across channels: picking TELEA for one CMYK channel and NS for another
-    fills them inconsistently and invents colour (a white region filled from blue sky can turn red). So
-    build both full results, score each by total edge energy inside the repaired bbox, and keep one."""
+
+def _crop_bounds(mask: np.ndarray, pad: int) -> tuple:
     ys, xs = np.where(mask > 0)
     if len(ys) == 0:
-        return arr.copy()
-    y0, y1 = ys.min(), ys.max() + 1
-    x0, x1 = xs.min(), xs.max() + 1
-    ch = 1 if arr.ndim == 2 else arr.shape[2]
+        return 0, 0, 0, 0
+    H, W = mask.shape[:2]
+    y0 = max(0, int(ys.min()) - pad); y1 = min(H, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad); x1 = min(W, int(xs.max()) + 1 + pad)
+    return y0, y1, x0, x1
 
-    def run(method):
-        res = arr.copy()
-        for c in range(ch):
-            plane = arr[..., c] if arr.ndim == 3 else arr
-            filled = cv2.inpaint(plane, mask, radius, method)
-            if arr.ndim == 3:
-                res[..., c] = filled
-            else:
-                res = filled
-        return res
 
-    def energy(img):
-        sub = img[y0:y1, x0:x1].astype(np.float32)
-        if sub.ndim == 3:
-            sub = sub.mean(axis=2)
-        return float(cv2.Laplacian(sub, cv2.CV_32F).var())
+def _grow_halo(arr: np.ndarray, mask: np.ndarray, max_grow: int = _HALO_MAX_GROW) -> np.ndarray:
+    """Grow ``mask`` into the connected anti-aliasing / drop-shadow ring around each stroke.
 
-    telea = run(cv2.INPAINT_TELEA)
-    ns = run(cv2.INPAINT_NS)
-    return telea if energy(telea) <= energy(ns) else ns
+    A geodesic (reconstruction) dilation bounded to ``max_grow`` steps: a background pixel is swallowed
+    only if it is (a) within ``max_grow`` px of the stroke AND (b) still carries ink contrast ≥
+    ``_HALO_REL_THRESH`` of the stroke's own contrast, measured against the *outer* background median. So
+    the mask hugs the halo but stops at the gradient — it cannot balloon the way a flat dilation does."""
+    if not _HAVE_CV2 or max_grow <= 0:
+        return mask
+    y0, y1, x0, x1 = _crop_bounds(mask, max_grow + _RING_PX + 2)
+    if y1 - y0 < 2 or x1 - x0 < 2:
+        return mask
+    sub = arr[y0:y1, x0:x1].astype(np.float32)
+    if sub.ndim == 2:
+        sub = sub[..., None]
+    msub = mask[y0:y1, x0:x1]
+    outer = cv2.dilate(msub, _ellipse(max_grow + _RING_PX))
+    bg_band = (outer > 0) & (msub == 0)
+    if int(bg_band.sum()) < 8 or not (msub > 0).any():
+        return mask
+    dist = np.zeros(sub.shape[:2], np.float32)
+    for c in range(sub.shape[2]):
+        med = float(np.median(sub[..., c][bg_band]))
+        dist = np.maximum(dist, np.abs(sub[..., c] - med))
+    stroke_mean = float(dist[msub > 0].mean())
+    if stroke_mean < 1.0:
+        return mask
+    halo_cand = (dist >= _HALO_REL_THRESH * stroke_mean).astype(np.uint8)
+    grown = (msub > 0).astype(np.uint8)
+    k = _ellipse(1)
+    for _ in range(max_grow):
+        nxt = grown | (cv2.dilate(grown, k) & halo_cand)
+        if np.array_equal(nxt, grown):
+            break
+        grown = nxt
+    out = mask.copy()
+    out[y0:y1, x0:x1] = np.maximum(msub, (grown > 0).astype(np.uint8) * 255)
+    return out
+
+
+# ── background typing + reconstruction (improvement D-2) ────────────────────
+_RING_PX = 4                 # width (px) of the real-pixel border ring sampled to seed/type a hole
+_STRONG_EDGE_GRAD = 36.0     # luma step (0..255 per px) that counts as a strong edge in the border ring
+_TEXTURED_EDGE_FRAC = 0.06   # border-ring strong-edge fraction above which a hole is treated as textured
+_TEXTURED_MAX_GRAD = 60.0    # a single sharp edge this strong in the ring also forces textured handling
+_LAPLACE_ITERS = 500         # max Jacobi iterations of the harmonic (Laplace) fill
+_LAPLACE_TOL = 0.05          # stop the solver when the largest hole change (0..255) drops below this
+_NS_RADIUS = 3               # cv2 Navier–Stokes inpaint radius for edge-aware (textured) fills
+
+
+def _grad_mag(lum: np.ndarray) -> np.ndarray:
+    """Sobel gradient magnitude normalised to approximate luma units per pixel (÷4 = sum of one axis'
+    positive kernel weights), so a hard black/white edge reads ≈255 and a gentle sky gradient reads a
+    few units — letting one threshold separate 'strong edge' from 'smooth gradient'."""
+    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3) / 4.0
+    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3) / 4.0
+    return cv2.magnitude(gx, gy)
+
+
+def _background_kind(crop: np.ndarray, mask_crop: np.ndarray) -> tuple:
+    """Decide 'textured' (strong edges cross the border ring — road marking, car boundary) vs 'smooth'
+    (flat or a clean gradient — sky) from the ring of real pixels just outside the mask."""
+    lum = _lum_plane(crop)
+    mag = _grad_mag(lum)
+    ring = (cv2.dilate(mask_crop, _ellipse(_RING_PX)) > 0) & (mask_crop == 0)
+    if int(ring.sum()) < 8:
+        return "smooth", 0.0
+    rmag = mag[ring]
+    edge_frac = float((rmag >= _STRONG_EDGE_GRAD).mean())
+    # textured if strong edges are common in the ring OR a single sharp edge (road marking, car boundary)
+    # borders the hole — a gentle sky gradient trips neither, so it still gets the harmonic fill.
+    textured = edge_frac >= _TEXTURED_EDGE_FRAC or float(np.percentile(rmag, 98)) >= _TEXTURED_MAX_GRAD
+    return ("textured" if textured else "smooth"), edge_frac
+
+
+def _harmonic_fill(crop: np.ndarray, mask_crop: np.ndarray) -> np.ndarray:
+    """Harmonic (Laplace) inpainting of the hole: solve ∇²=0 inside the mask with the surrounding real
+    pixels as a fixed Dirichlet boundary. A linear gradient is harmonic, so a sky gradient is reproduced
+    straight through the hole with NO isotropic blob (the defect isotropic TELEA leaves). The identical
+    iterative solve runs on every CMYK channel, so no channel is filled differently and no colour is
+    invented."""
+    hole = mask_crop > 0
+    a = crop.astype(np.float32)
+    single = a.ndim == 2
+    if single:
+        a = a[..., None]
+    res = a.copy()
+    k = np.array([[0, 0.25, 0], [0.25, 0, 0.25], [0, 0.25, 0]], np.float32)
+    ring = (cv2.dilate(mask_crop, _ellipse(2)) > 0) & (~hole)
+    for c in range(a.shape[2]):
+        ch = res[..., c]
+        ch[hole] = float(ch[ring].mean()) if ring.any() else float(ch.mean())
+        for _ in range(_LAPLACE_ITERS):
+            blur = cv2.filter2D(ch, cv2.CV_32F, k, borderType=cv2.BORDER_REPLICATE)
+            delta = np.abs(blur[hole] - ch[hole])
+            ch[hole] = blur[hole]
+            if delta.size == 0 or float(delta.max()) < _LAPLACE_TOL:
+                break
+        res[..., c] = ch
+    out = np.clip(res, 0, 255).astype(np.uint8)
+    return out[..., 0] if single else out
+
+
+def _edge_aware_fill(crop: np.ndarray, mask_crop: np.ndarray) -> np.ndarray:
+    """Edge-aware fill for textured / strong-edge backgrounds: cv2 Navier–Stokes, which continues
+    isophotes (edges) into the hole instead of averaging across them, so a white road line or a car
+    boundary is propagated rather than smeared flat. The SAME method runs on every channel. The quality
+    gate still rejects the result if an edge was in fact bridged or flattened."""
+    single = crop.ndim == 2
+    ch = 1 if single else crop.shape[2]
+    res = crop.copy()
+    m = np.ascontiguousarray(mask_crop)
+    for c in range(ch):
+        plane = np.ascontiguousarray(crop if single else crop[..., c])
+        filled = cv2.inpaint(plane, m, _NS_RADIUS, cv2.INPAINT_NS)
+        if single:
+            res = filled
+        else:
+            res[..., c] = filled
+    return res
+
+
+# ── quality gate: accept, else route to review (improvement D-3) ────────────
+_GATE_RESIDUAL_CONTRAST = 14.0   # ink still under the mask after the fill (ring contrast) ⇒ reject
+_GATE_SEAM_GRAD = 18.0           # mean boundary gradient added by the fill that signals a patch seam
+_GATE_SEAM_STRONG = 30.0         # per-px added gradient counted as seam ink for the straight-line test
+_GATE_SURROUND_STRUCT = 12.0     # ring edge-energy above which structure is "present" and must continue
+_GATE_FLATTEN_RATIO = 0.45       # hole mean edge-energy below this fraction of the ring's ⇒ flattened
+_GATE_EDGE_CONTINUITY = 0.45     # a sharp edge bordering the hole must keep ≥ this share of its strength
+                                 # inside the fill, else it was bridged/blurred (road marking, car edge)
+
+
+def _has_straight_seam(gmag_after: np.ndarray, gmag_before: np.ndarray, boundary: np.ndarray) -> bool:
+    """True if the fill added a long, straight, high-contrast contour along the mask border — the
+    signature of a rectangle/patch edge (a real glyph silhouette is curved, not a straight run)."""
+    d = np.clip(gmag_after - gmag_before, 0, None)
+    band = cv2.dilate(boundary.astype(np.uint8), _ellipse(2)) > 0
+    strong = ((d > _GATE_SEAM_STRONG) & band).astype(np.uint8) * 255
+    if int((strong > 0).sum()) < 10:
+        return False
+    minlen = max(12, int(0.5 * max(strong.shape)))
+    lines = cv2.HoughLinesP(strong, 1, np.pi / 180.0, threshold=minlen,
+                            minLineLength=minlen, maxLineGap=2)
+    return lines is not None and len(lines) > 0
+
+
+def _repair_acceptable(before: np.ndarray, after: np.ndarray, mask_crop: np.ndarray) -> tuple:
+    """Accept the repaired crop only if ALL gate conditions hold; else (False, reason) → route to review.
+
+    1. no residual placeholder ink survives under the mask (ring-contrast, via ``_has_residual``),
+    2. no straight high-contrast patch/rectangle seam was introduced along the mask border,
+    3. structure present around the hole continues through it — a fill that blurred a sharp edge or
+       flattened a gradient is rejected EVEN WHEN its result has low variance (low variance is compared
+       against the surrounding real pixels, never treated as 'good' on its own)."""
+    hole = mask_crop > 0
+    if int(hole.sum()) < 1:
+        return False, "nothing to repair in region"
+    if _has_residual(after, mask_crop, min_contrast=_GATE_RESIDUAL_CONTRAST):
+        return False, "baked ink still visible after repair"
+    gmag_b = _grad_mag(_lum_plane(before))
+    gmag_a = _grad_mag(_lum_plane(after))
+    boundary = (cv2.dilate(mask_crop, _ellipse(1)) > 0) ^ (cv2.erode(mask_crop, _ellipse(1)) > 0)
+    if int(boundary.sum()) >= 8:
+        seam_mean = float(gmag_a[boundary].mean() - gmag_b[boundary].mean())
+        if seam_mean > _GATE_SEAM_GRAD and _has_straight_seam(gmag_a, gmag_b, boundary):
+            return False, "repair introduced a straight patch seam"
+    ring = (cv2.dilate(mask_crop, _ellipse(_RING_PX)) > 0) & (~hole)
+    if int(ring.sum()) >= 8 and int(hole.sum()) >= 4:
+        rmag = gmag_a[ring]       # == before outside the mask (those pixels are unchanged)
+        hmag = gmag_a[hole]
+        # (a) a SHARP edge bordering the hole (road marking, car boundary) must continue through it; if
+        # the fill bridged/blurred it the hole goes smooth while the ring stays sharp. High percentiles
+        # (not means) are used so a thin bright line that only partly borders the hole is not diluted.
+        ring_edge = float(np.percentile(rmag, 98))
+        hole_edge = float(np.percentile(hmag, 98))
+        if ring_edge >= _STRONG_EDGE_GRAD and hole_edge < _GATE_EDGE_CONTINUITY * ring_edge:
+            return False, "repair blurred a sharp edge through the hole (needs manual review)"
+        # (b) broad structure (texture) flattened: the ring carries energy but the fill went flat.
+        surround = float(rmag.mean())
+        inside = float(hmag.mean())
+        if surround >= _GATE_SURROUND_STRUCT and inside < _GATE_FLATTEN_RATIO * surround:
+            return False, "repair flattened structured background (needs manual review)"
+    return True, ""
+
+
+def _repair_region(arr: np.ndarray, out: np.ndarray, mask: np.ndarray, radius: int) -> tuple:
+    """Fill ``mask`` by background type, run the quality gate, and on acceptance composite ONLY the hole
+    pixels of the filled crop into ``out`` (in place). Returns (accepted, kind, reason)."""
+    pad = _RING_PX + max(radius, 2) + 3
+    y0, y1, x0, x1 = _crop_bounds(mask, pad)
+    if y1 - y0 < 2 or x1 - x0 < 2:
+        return False, "smooth", "region too small to repair"
+    before = arr[y0:y1, x0:x1]
+    mcrop = mask[y0:y1, x0:x1]
+    kind, _frac = _background_kind(before, mcrop)
+    filled = _edge_aware_fill(before, mcrop) if kind == "textured" else _harmonic_fill(before, mcrop)
+    ok, reason = _repair_acceptable(before, filled, mcrop)
+    if not ok:
+        return False, kind, reason
+    hole = mcrop > 0
+    sub = out[y0:y1, x0:x1]
+    sub[hole] = filled[hole]
+    return True, kind, ""
 
 
 def _render_page_small(pdf_bytes: bytes, page_index: int, dpi: float = 48.0):
@@ -371,8 +572,8 @@ def inpaint_covering_image(
     text_mask = render_text_mask(pdf_bytes_for_mask, page_index, page_w, page_h, dpi)
     ppi = ip.width / max((ip.device_rect[2] - ip.device_rect[0]) / 72.0, 1e-6)  # image px per inch
     if dilate_px is None:
-        dilate_px = max(2, int(round(ppi / 100.0)))   # cover anti-aliasing / small baked-vs-clip offset
-    radius = max(3, int(round(ppi / 110.0)))          # tight fill — a large radius over-blurs gradients
+        dilate_px = _HALO_SAFETY_DILATE                # sub-pixel AA seed; the halo ring grows the rest
+    radius = max(3, int(round(ppi / 110.0)))           # crop padding / NS fill radius
 
     # protected regions in image pixels
     prot = np.zeros((data.height, data.width), dtype=np.uint8)
@@ -380,7 +581,8 @@ def inpaint_covering_image(
         px0, py0, px1, py1 = _image_px_bbox(ip, rdev)
         prot[py0:py1, px0:px1] = 1
 
-    combined = np.zeros((data.height, data.width), dtype=np.uint8)
+    # build each block's halo-aware glyph mask (improvement D-1); defer the fill so the quality gate
+    # (D-3) can accept or reject each region independently, keeping original pixels where it refuses.
     pending: list[tuple] = []
     for b, cls in targets:
         rect_dev = analysis.block_rect_dev(b, page_h)
@@ -391,35 +593,50 @@ def inpaint_covering_image(
         if int((mg > 0).sum()) >= min_mask_px and _has_residual(data.array, mg):
             # glyphs align with a baked copy: union in segmented ink *near* the glyphs so a small
             # baked-vs-clip offset (ghosting) is fully covered, without grabbing far-off artwork.
-            near = _dilate(mg, dilate_px + 2)
+            near = _dilate(mg, _HALO_MAX_GROW + 2)
             m = mg | (ms & near)
-            src, conf = "glyph", 0.9
+            src = "glyph"
         elif ms_has:
             # no residual under the glyphs (clip glyphs absent or misaligned) but baked ink is present
             # in the bbox → segment it (pure raster_text, or a hybrid whose clip glyphs don't line up).
             m = ms
-            src, conf = "segmentation", 0.6
+            src = "segmentation"
         else:
             # no residual under glyphs and no baked ink → structural removal already cleaned this block
             repairs.append(BlockRepair(b.id, False, 1.0, "clean after removal (no baked copy)", 0))
             continue
-        # dilate to swallow anti-aliased halo (segmentation harder, since it catches only stroke cores)
-        m = _dilate(m, dilate_px + (4 if src == "segmentation" else 0))
+        # seed sub-pixel AA, then grow only into the connected halo/drop-shadow ring (bounded, D-1)
+        m = _dilate(m, dilate_px)
+        m = _grow_halo(data.array, m, _HALO_MAX_GROW)
         mpx = int((m > 0).sum())
         if mpx < min_mask_px:
             repairs.append(BlockRepair(b.id, False, 0.0, "no ink found to clean", 0))
             continue
         if int(((m > 0) & (prot > 0)).sum()) > 0:
+            # never touch protected artwork — route the block to review instead of smudging it
             repairs.append(BlockRepair(b.id, False, 0.3, "overlaps protected artwork", mpx))
             continue
-        conf = 0.9 if src == "glyph" else 0.6
-        pending.append((b, m, conf, src, mpx))
-        combined |= m
+        pending.append((b, m, src, mpx))
 
-    if not pending or int((combined > 0).sum()) == 0:
+    if not pending:
         return repairs, False
 
-    edited_arr = _inpaint_channels(data.array, combined, radius)
+    # fill + gate each region; accepted holes are composited into edited_arr, rejected ones left as-is
+    edited_arr = data.array.copy()
+    any_edit = False
+    for b, m, src, mpx in pending:
+        accepted, kind, reason = _repair_region(data.array, edited_arr, m, radius)
+        if accepted:
+            any_edit = True
+            conf = 0.9 if src == "glyph" else 0.6
+            repairs.append(BlockRepair(b.id, True, conf, f"inpainted ({src}, {kind})", mpx))
+        else:
+            # the repair would be visibly bad (residual ink, patch seam, blurred/flattened structure):
+            # refuse it and flag for manual review rather than ship a smudge (improvement D-3).
+            repairs.append(BlockRepair(b.id, False, 0.3, f"repair not shippable: {reason}", mpx))
+
+    if not any_edit:
+        return repairs, False
 
     # write back (clone if the image is painted in more than one placement)
     shared = sum(1 for p in structure.image_paints if p.objgen == ip.objgen) > 1
@@ -430,8 +647,6 @@ def inpaint_covering_image(
     else:
         imageio.write_back(xobj, edited_arr, invert_decode=invert_decode)
 
-    for b, _m, conf, src, mpx in pending:
-        repairs.append(BlockRepair(b.id, True, conf, f"inpainted ({src})", mpx))
     return repairs, True
 
 

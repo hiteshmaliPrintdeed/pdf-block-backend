@@ -27,7 +27,7 @@ from .contracts import DetectedBlock, PageBox, ProtectedRegion
 log = logging.getLogger(__name__)
 
 # classes removed structurally from the content stream vs. repaired on the covering image
-_STRUCTURAL = {"vector_text", "clipping_text"}
+_STRUCTURAL = {"vector_text", "clipping_text", "form_text"}
 _RASTER = {"raster_text", "hybrid_text"}
 
 
@@ -107,6 +107,19 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
         for g in analysis.glyphs_in_block(structure, b, ph):
             drops_by_path.setdefault(g.path, {}).setdefault(g.op_index, set()).add(g.glyph_index)
 
+    # form_text: drop the single page-level `Do /FmN` that paints the block's solo-form stencil. Only the
+    # confirmed placement is removed (its exact op index on the page), never a form shared with other art
+    # (form_stencil_for_block requires form_solo), so this is a lossless copy-on-write of that one op.
+    op_drops_by_path: dict[tuple, set[int]] = {}
+    for b in removable:
+        if b.text_class != "form_text":
+            continue
+        ph = pages[b.page].height_pt
+        ip = analysis.form_stencil_for_block(structure, b, ph)
+        if ip is not None and ip.page_do_index is not None:
+            page_path = (("page", b.page),)
+            op_drops_by_path.setdefault(page_path, set()).add(ip.page_do_index)
+
     # clip groups fully covered by the removals → delete the whole q..Q range
     del_ranges: dict[tuple, list[tuple]] = {}
     for grp in structure.clip_groups:
@@ -121,7 +134,9 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
             del_ranges.setdefault(grp.path, []).append((grp.q_index, grp.q_close_index))
 
     removed_total = 0
-    for path, drops in drops_by_path.items():
+    all_paths = set(drops_by_path) | set(del_ranges) | set(op_drops_by_path)
+    for path in all_paths:
+        drops = drops_by_path.get(path, {})
         owner = _resolve_owner(pdf, path)
         if owner is None:
             continue
@@ -131,8 +146,12 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
             log.debug("removal: parse failed for %s", path, exc_info=True)
             continue
         ranges = del_ranges.get(path, [])
+        op_drops = op_drops_by_path.get(path, set())
         out = []
         for idx, (operands, op) in enumerate(instr):
+            if idx in op_drops:
+                removed_total += 1
+                continue  # a confirmed form-stencil Do op → drop this one placement
             if any(q <= idx <= qc for (q, qc) in ranges):
                 removed_total += 1
                 continue

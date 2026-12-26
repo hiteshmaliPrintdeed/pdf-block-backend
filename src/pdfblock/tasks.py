@@ -11,9 +11,9 @@ import logging
 import zipfile
 
 from . import blocks as blocks_mod
-from . import idml, ingest, jobstore, processing, storage
+from . import classify, idml, ingest, jobstore, processing, storage
 from .celery_app import app
-from .contracts import PagePreview
+from .contracts import BlockedBlock, PagePreview
 from .config import get_settings
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,10 @@ def process_document(doc_id: str) -> None:
                 ocr_dpi=cfg.ocr_dpi,
                 ocr_min_conf=cfg.ocr_min_confidence,
             )
+
+        # Seed protected regions from the classified roles (logos/brands/uncertain), so cleanup never
+        # removes or inpaints that artwork. Rebuilt from the current roles; the original is never mutated.
+        doc.protected_regions = classify.protected_regions_for(doc.blocks)
 
         dpi = get_settings().preview_dpi
         previews: list[PagePreview] = []
@@ -111,8 +115,55 @@ def export_document(export_id: str) -> None:
             for w in cleanup_warnings:
                 log.info("export %s: %s", export_id, w)
 
+        # Diagnostic "cleaned" preview (allowed even when the export is gated — S2): render the substrate
+        # so staff can inspect the repair in the comparison view before any ZIP is produced.
+        try:
+            dpi = get_settings().preview_dpi
+            cleaned_pvs: list[PagePreview] = []
+            for pidx in range(doc.page_count):
+                png, w, h = processing.render_page_png(substrate, pidx, dpi)
+                key = f"documents/{doc.id}/cleaned_p{pidx}.png"
+                storage.put_bytes(key, png, "image/png")
+                cleaned_pvs.append(PagePreview(page=pidx, width_px=w, height_px=h, key=key, dpi=dpi))
+            doc.variant_previews["cleaned"] = cleaned_pvs
+        except Exception:
+            log.exception("cleaned preview render failed for export %s", export_id)
+
+        # ── export gate (S2): never inject customer text over a placeholder that is still visible. A
+        # block that could not be cleaned (requires_review) or whose classification is unresolved
+        # (manual_review) blocks the whole ZIP until a human fixes/reclassifies it. A confirmed protected
+        # logo does NOT block. Diagnostic previews already exist, so staff can see what failed.
+        jobstore.save_document(doc)  # persist cleanup methods + review flags before gating
+        blocking = [
+            BlockedBlock(block_id=b.id, name=b.name,
+                         reasons=(b.review_reasons or ["requires_review"]))
+            for b in doc.blocks
+            if b.requires_review or b.content_role == "manual_review"
+        ]
+        if blocking:
+            job.status = "blocked"
+            job.blocked = blocking
+            job.error = (f"export blocked: {len(blocking)} block(s) need review before export "
+                         f"({', '.join(b.name for b in blocking[:8])})")
+            jobstore.save_export(job)
+            log.warning("export %s blocked by %d unresolved block(s)", export_id, len(blocking))
+            return
+
         block_pdf = blocks_mod.inject_blocks(substrate, doc.blocks, page_heights)
         fonts = blocks_mod.extract_embedded_fonts(pdf_bytes)
+
+        # "personalized" preview variant (blocks injected) for the comparison view
+        try:
+            dpi = get_settings().preview_dpi
+            pers_pvs: list[PagePreview] = []
+            for pidx in range(doc.page_count):
+                png, w, h = processing.render_page_png(block_pdf, pidx, dpi)
+                key = f"documents/{doc.id}/personalized_p{pidx}.png"
+                storage.put_bytes(key, png, "image/png")
+                pers_pvs.append(PagePreview(page=pidx, width_px=w, height_px=h, key=key, dpi=dpi))
+            doc.variant_previews["personalized"] = pers_pvs
+        except Exception:
+            log.exception("personalized preview render failed for export %s", export_id)
         jobstore.save_document(doc)  # persist per-block cleanup method + any review flags
 
         zbuf = io.BytesIO()

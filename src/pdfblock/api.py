@@ -12,9 +12,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from . import jobstore, processing, storage
+from typing import Optional
+
+from . import classify, jobstore, processing, storage
 from .config import get_settings
-from .contracts import DetectedBlock, Document, ExportJob, FontAsset
+from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset
 from .fonts import InvalidFont, normalize_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
 from .tasks import export_document, process_document
@@ -85,14 +87,16 @@ def get_document(doc_id: str) -> dict:
 
 
 @app.get("/documents/{doc_id}/preview")
-def document_preview(doc_id: str, page: int = 0) -> dict:
+def document_preview(doc_id: str, page: int = 0, variant: str = "original") -> dict:
     doc = jobstore.get_document(doc_id)
     if doc is None:
         raise HTTPException(404, "document not found")
-    pv = next((p for p in doc.previews if p.page == page), None)
+    pvs = doc.previews if variant == "original" else doc.variant_previews.get(variant, [])
+    pv = next((p for p in pvs if p.page == page), None)
     if pv is None:
-        raise HTTPException(404, "preview not ready")
-    return {"url": storage.presigned_get(pv.key), "width_px": pv.width_px, "height_px": pv.height_px}
+        raise HTTPException(404, f"preview not ready (variant={variant})")
+    return {"url": storage.presigned_get(pv.key), "width_px": pv.width_px, "height_px": pv.height_px,
+            "variant": variant}
 
 
 class SaveBlocksReq(BaseModel):
@@ -105,8 +109,83 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
     if doc is None:
         raise HTTPException(404, "document not found")
     doc.blocks = req.blocks
+    doc.protected_regions = classify.protected_regions_for(doc.blocks)
     jobstore.save_document(doc)
     return {"saved": len(req.blocks)}
+
+
+# ── content-role override / reset (S4: reversible, recomputed from the immutable original) ───────────
+class ReclassifyReq(BaseModel):
+    content_role: ContentRole
+    editable: Optional[bool] = None   # override the role's default editability
+    protected: Optional[bool] = None  # override the role's default protection
+
+
+def _apply_role(b: DetectedBlock, role: str, editable: Optional[bool], protected: Optional[bool],
+                *, overridden: bool) -> None:
+    de, dp, drev = classify.role_defaults(role)
+    b.content_role = role
+    b.editable = de if editable is None else editable
+    b.protected = dp if protected is None else protected
+    b.exported = b.editable
+    b.role_overridden = overridden
+    b.role_confidence = 1.0 if overridden else b.role_confidence
+    # a resolved override clears the review flag it carried; an explicit manual_review keeps it
+    b.requires_review = drev
+    if not drev and "uncertain_brand_vs_field" in b.review_reasons:
+        b.review_reasons.remove("uncertain_brand_vs_field")
+
+
+def _find_block(doc: Document, block_id: str) -> DetectedBlock:
+    b = next((x for x in doc.blocks if x.id == block_id), None)
+    if b is None:
+        raise HTTPException(404, "block not found")
+    return b
+
+
+@app.patch("/documents/{doc_id}/blocks/{block_id}")
+def reclassify_block(doc_id: str, block_id: str, req: ReclassifyReq) -> dict:
+    """Manually set a block's content role. The original artwork is immutable and cleanup always
+    regenerates from it, so this only updates the role + protected regions; the next export reflects it.
+    """
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    b = _find_block(doc, block_id)
+    if b.detected_role is None:
+        b.detected_role = b.content_role
+    _apply_role(b, req.content_role, req.editable, req.protected, overridden=True)
+    doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    jobstore.save_document(doc)
+    return _document_view(doc)
+
+
+@app.post("/documents/{doc_id}/blocks/{block_id}/reset")
+def reset_block(doc_id: str, block_id: str) -> dict:
+    """Revert a block to the role the detector assigned (undo a manual override)."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    b = _find_block(doc, block_id)
+    role = b.detected_role or b.content_role or "dynamic_text"
+    _apply_role(b, role, None, None, overridden=False)
+    doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    jobstore.save_document(doc)
+    return _document_view(doc)
+
+
+@app.post("/documents/{doc_id}/blocks/reset")
+def reset_all_blocks(doc_id: str) -> dict:
+    """Restore every block to its detected role (restore original artwork / clear all overrides)."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    for b in doc.blocks:
+        if b.role_overridden and b.detected_role:
+            _apply_role(b, b.detected_role, None, None, overridden=False)
+    doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    jobstore.save_document(doc)
+    return _document_view(doc)
 
 
 # ── optional clean background ───────────────────────────────────────────────
@@ -170,6 +249,19 @@ def start_export(doc_id: str) -> dict:
         raise HTTPException(404, "document not found")
     if doc.status != "ready":
         raise HTTPException(409, f"document not ready (status={doc.status})")
+    # Synchronous pre-gate (S2): unresolved classifications are known before cleanup runs — refuse now so
+    # the UI can surface them immediately. Cleanup-time failures are gated again in the worker.
+    pre_blocked = [
+        {"block_id": b.id, "name": b.name,
+         "reasons": (b.review_reasons or ["requires_review"])}
+        for b in doc.blocks
+        if b.content_role == "manual_review" or b.requires_review
+    ]
+    if pre_blocked:
+        raise HTTPException(409, detail={
+            "error": f"{len(pre_blocked)} block(s) need review before export",
+            "blocked": pre_blocked,
+        })
     job = ExportJob(id=uuid.uuid4().hex[:12], document_id=doc_id)
     jobstore.save_export(job)
     export_document.delay(job.id)
