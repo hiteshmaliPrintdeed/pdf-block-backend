@@ -1,0 +1,610 @@
+"""PDF parse / detect / render — the reusable heavy logic.
+
+Adapted from graphx's approach in ``graphx_processing/pdf`` (pypdf for structure + boxes,
+pypdfium2 for object geometry and rasters; NO PyMuPDF). Kept dependency-light so it can later be
+folded into ``graphx_processing/pdf``.
+
+Detection recovers OPS-style editable blocks from flattened / Illustrator PDFs whose text is drawn
+one glyph per object: glyphs are clustered back into text lines by shared baseline, each line
+becomes one block (one true column split on large horizontal gaps). Fonts come from the page's own
+font resources when the glyph objects report none (common for subset fonts). Full-bleed background
+images and decorative slivers are suppressed; a page that is mostly a raster image with little live
+text is flagged so the caller knows some fields may be baked into the artwork (OCR territory).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import logging
+import math
+import re
+import statistics
+import uuid
+from dataclasses import dataclass, field
+
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
+from pypdf import PdfReader
+
+from . import ocr
+from .contracts import Color, DetectedBlock, PageBox, Rect
+
+log = logging.getLogger(__name__)
+
+# ── tunables (named, not Acura-specific) ───────────────────────────────────
+_BASELINE_TOL_FACTOR = 0.45   # glyphs share a line if baselines are within this × font size
+_COLUMN_GAP_FACTOR = 2.5      # a horizontal gap wider than this × size starts a new column/block
+_SPACE_GAP_FACTOR = 0.28      # a gap wider than this × size becomes a space in reconstructed text
+_MIN_W, _MIN_H = 1.0, 0.5     # drop degenerate slivers
+_BG_IMAGE_AREA_FRAC = 0.55    # an image covering ≥ this fraction of the page is background → drop
+_DECOR_IMAGE_AREA_FRAC = 0.004  # an image smaller than this fraction is decorative → drop
+_FULLBLEED_FRAC = 0.60        # an image this large marks the page as having baked-in artwork
+_SPARSE_TEXT_BLOCKS = 4       # ≤ this many text lines + a full-bleed image ⇒ likely rasterized text
+_CONF_TEXT = 0.95
+_CONF_TEXT_FONT_FALLBACK = 0.85
+_CONF_TEXT_AMBIGUOUS = 0.75
+_CONF_IMAGE = 0.4
+_CONF_OCR_CAP = 0.6           # OCR-recovered blocks never score above this (always review)
+_OCR_DEDUP_IOU = 0.3          # an OCR line overlapping a live block this much is a duplicate
+
+_SUBSET_TAG = re.compile(r"^[A-Z]{6}\+")
+_ENC_SUFFIX = re.compile(r"-(Identity-H|Identity-V|UniGB[\w-]*|UniCNS[\w-]*|UniJIS[\w-]*|UniKS[\w-]*)$")
+
+
+# ── geometry & page boxes (reads what analyze.py reads) ────────────────────
+def _box(page_obj, name: str) -> list[float] | None:
+    """Return [llx,lly,urx,ury] only if the box is explicitly on the page dict."""
+    raw = page_obj.get(name)
+    if raw is None:
+        return None
+    try:
+        r = raw.get_object()
+        return [float(r[0]), float(r[1]), float(r[2]), float(r[3])]
+    except Exception:
+        return None
+
+
+def analyze(pdf_bytes: bytes) -> tuple[int, list[PageBox]]:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    pages: list[PageBox] = []
+    for page in reader.pages:
+        mb = page.mediabox
+        media = [float(mb.left), float(mb.bottom), float(mb.right), float(mb.top)]
+        try:
+            user_unit = float(page.user_unit)
+        except Exception:
+            user_unit = 1.0
+        pages.append(
+            PageBox(
+                media=media,
+                crop=_box(page, "/CropBox"),
+                bleed=_box(page, "/BleedBox"),
+                trim=_box(page, "/TrimBox"),
+                art=_box(page, "/ArtBox"),
+                rotation=int(page.rotation or 0),
+                user_unit=user_unit,
+                width_pt=round(media[2] - media[0], 3),
+                height_pt=round(media[3] - media[1], 3),
+            )
+        )
+    return len(reader.pages), pages
+
+
+# ── font-name resolution (fixes pdfium's font=None on subset fonts) ─────────
+def _clean_font_name(basefont: str) -> str:
+    s = basefont.lstrip("/")
+    s = _SUBSET_TAG.sub("", s)        # drop the "ABCDEF+" subset prefix
+    s = _ENC_SUFFIX.sub("", s)        # drop CID encoding suffix like "-Identity-H"
+    return s.strip()
+
+
+def _page_font_lists(pdf_bytes: bytes) -> list[list[str]]:
+    """Per page, the distinct cleaned BaseFont names declared in /Resources/Font.
+
+    Flattened/Illustrator PDFs embed subset fonts whose base name pdfium cannot read back; the page
+    resources still carry it, so a page with exactly one text font lets us assign it unambiguously.
+    """
+    out: list[list[str]] = []
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+    except Exception:
+        return out
+    for page in reader.pages:
+        names: list[str] = []
+        try:
+            res = page.get("/Resources")
+            res = res.get_object() if res is not None else None
+            fonts = res.get("/Font") if res is not None else None
+            fonts = fonts.get_object() if fonts is not None else None
+            if fonts:
+                for _k, fref in fonts.items():
+                    try:
+                        bf = fref.get_object().get("/BaseFont")
+                    except Exception:
+                        bf = None
+                    if bf:
+                        nm = _clean_font_name(str(bf))
+                        if nm and nm not in names:
+                            names.append(nm)
+        except Exception:
+            pass
+        out.append(names)
+    return out
+
+
+# ── pdfium object readers ──────────────────────────────────────────────────
+def _font_name(text_obj) -> str | None:
+    try:
+        font = pdfium_c.FPDFTextObj_GetFont(text_obj.raw)
+        if not font:
+            return None
+        buf = ctypes.create_string_buffer(128)
+        n = pdfium_c.FPDFFont_GetBaseFontName(font, buf, 128)
+        if n:
+            return _clean_font_name(buf.value.decode("utf-8", "ignore")) or None
+    except Exception:
+        pass
+    return None
+
+
+def _font_size(text_obj) -> float | None:
+    try:
+        size = ctypes.c_float()
+        if pdfium_c.FPDFTextObj_GetFontSize(text_obj.raw, ctypes.byref(size)):
+            return round(float(size.value), 2)
+    except Exception:
+        pass
+    return None
+
+
+def _fill_color(obj) -> Color | None:
+    try:
+        r = ctypes.c_uint(); g = ctypes.c_uint(); b = ctypes.c_uint(); a = ctypes.c_uint()
+        if pdfium_c.FPDFPageObj_GetFillColor(
+            obj.raw, ctypes.byref(r), ctypes.byref(g), ctypes.byref(b), ctypes.byref(a)
+        ):
+            return Color(space="rgb", values=[r.value / 255, g.value / 255, b.value / 255])
+    except Exception:
+        pass
+    return None
+
+
+def _lum(px) -> float:
+    return 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]
+
+
+def _sample_text_color(pil, px0: float, py0: float, px1: float, py1: float) -> Color | None:
+    """True visual colour of a text line from the rendered raster, not the content-stream fill op.
+
+    White/clipping/overprinted glyphs report a fill of black (or an unrelated clip colour) in the PDF
+    operators, so the injected block colour comes out wrong. Here we read what the page actually shows:
+    take the line's background luminance from a thin ring just outside the box, then return the median
+    RGB of the "ink" pixels inside the box — those whose luminance differs most from that background.
+    White text on a dark photo ⇒ white; black on white ⇒ black; a solid colour ⇒ that colour. Returns
+    None when there is no clear ink/background separation (tiny box, empty line), so the caller can fall
+    back to the operator colour.
+    """
+    if pil is None:
+        return None
+    W, H = pil.size
+    x0, y0 = max(0, int(px0)), max(0, int(py0))
+    x1, y1 = min(W, int(round(px1))), min(H, int(round(py1)))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    off = 3
+    ring = []
+    for xx in range(x0, x1, max(1, (x1 - x0) // 16)):
+        for yy in (y0 - off, y1 + off - 1):
+            if 0 <= yy < H:
+                ring.append(pil.getpixel((xx, yy)))
+    for yy in range(y0, y1, max(1, (y1 - y0) // 8)):
+        for xx in (x0 - off, x1 + off - 1):
+            if 0 <= xx < W:
+                ring.append(pil.getpixel((xx, yy)))
+    inside = []
+    stride = max(1, int(((x1 - x0) * (y1 - y0) / 4000) ** 0.5))
+    for yy in range(y0, y1, stride):
+        for xx in range(x0, x1, stride):
+            inside.append(pil.getpixel((xx, yy)))
+    if len(inside) < 4:
+        return None
+    ring = [p[:3] if isinstance(p, tuple) else (p, p, p) for p in ring]
+    inside = [p[:3] if isinstance(p, tuple) else (p, p, p) for p in inside]
+    ring_lum = sorted(_lum(p) for p in ring)
+    bg = ring_lum[len(ring_lum) // 2] if ring_lum else sorted(_lum(p) for p in inside)[len(inside) // 2]
+    inside.sort(key=lambda p: abs(_lum(p) - bg))
+    ink = inside[int(len(inside) * 0.85):] or inside[-1:]
+    if abs(sum(_lum(p) for p in ink) / len(ink) - bg) < 22:
+        return None  # no clear text/background contrast — don't trust a sampled colour
+    ink.sort(key=lambda p: p[0] + p[1] + p[2])
+    r, g, b = ink[len(ink) // 2]
+    return Color(space="rgb", values=[round(r / 255, 4), round(g / 255, 4), round(b / 255, 4)])
+
+
+def _matrix_scale(obj) -> float | None:
+    """Uniform scale of a page object's own matrix — flattened/exported PDFs draw text at nominal
+    size 1 and carry the real size in this matrix."""
+    try:
+        m = obj.get_matrix()
+        return math.sqrt(abs(m.a * m.d - m.b * m.c))
+    except Exception:
+        return None
+
+
+def _effective_size(obj, height: float) -> float | None:
+    raw = _font_size(obj)
+    scale = _matrix_scale(obj)
+    if raw and scale:
+        eff = round(raw * scale, 1)
+        if eff >= 2:
+            return eff
+    if raw and raw >= 2:
+        return raw
+    return round(height, 1) if height >= 2 else (raw or None)
+
+
+# ── text clustering: glyphs → lines → blocks ───────────────────────────────
+@dataclass
+class _Glyph:
+    left: float
+    bottom: float
+    right: float
+    top: float
+    text: str
+    size: float
+    font: str | None
+    color: Color | None
+
+
+@dataclass
+class _Line:
+    base: float
+    n: int
+    glyphs: list[_Glyph] = field(default_factory=list)
+
+
+@dataclass
+class _LineBlock:
+    left: float
+    bottom: float
+    right: float
+    top: float
+    text: str
+    size: float
+    font: str | None
+    color: Color | None
+
+
+def _cluster_text_lines(glyphs: list[_Glyph]) -> list[_LineBlock]:
+    """Group per-glyph text objects into text-line blocks by shared baseline, then split each line
+    only on a large horizontal gap (a genuine second column)."""
+    if not glyphs:
+        return []
+    med = statistics.median([g.size for g in glyphs if g.size]) or 8.0
+    glyphs = sorted(glyphs, key=lambda g: (-g.bottom, g.left))
+    lines: list[_Line] = []
+    for g in glyphs:
+        tol = _BASELINE_TOL_FACTOR * max(g.size or med, med)
+        for ln in lines:
+            if abs(g.bottom - ln.base) <= tol:
+                ln.glyphs.append(g)
+                ln.base = (ln.base * ln.n + g.bottom) / (ln.n + 1)
+                ln.n += 1
+                break
+        else:
+            lines.append(_Line(base=g.bottom, n=1, glyphs=[g]))
+
+    blocks: list[_LineBlock] = []
+    for ln in lines:
+        gs = sorted(ln.glyphs, key=lambda g: g.left)
+        segments: list[list[_Glyph]] = [[gs[0]]]
+        for prev, cur in zip(gs, gs[1:]):
+            size = max(cur.size, prev.size, 1.0)
+            if cur.left - prev.right > _COLUMN_GAP_FACTOR * size:
+                segments.append([cur])
+            else:
+                segments[-1].append(cur)
+        for seg in segments:
+            text = ""
+            for prev, cur in zip([None, *seg], seg):
+                if prev is not None and cur.left - prev.right > _SPACE_GAP_FACTOR * max(cur.size, 1.0):
+                    text += " "
+                text += cur.text
+            text = text.strip()
+            if not text:
+                continue
+            sizes = [g.size for g in seg if g.size]
+            colors = [g.color for g in seg if g.color]
+            fonts = [g.font for g in seg if g.font]
+            blocks.append(
+                _LineBlock(
+                    left=min(g.left for g in seg),
+                    bottom=min(g.bottom for g in seg),
+                    right=max(g.right for g in seg),
+                    top=max(g.top for g in seg),
+                    text=text,
+                    size=round(statistics.median(sizes), 1) if sizes else round(med, 1),
+                    font=fonts[0] if fonts else None,
+                    color=colors[0] if colors else None,
+                )
+            )
+    blocks.sort(key=lambda b: (-b.top, b.left))
+    return blocks
+
+
+def _infer_align(blocks: list[_LineBlock]) -> str:
+    """Preserve original alignment: pick the edge that is most consistent across lines."""
+    if len(blocks) < 2:
+        return "left"
+    lefts = [b.left for b in blocks]
+    rights = [b.right for b in blocks]
+    centers = [(b.left + b.right) / 2 for b in blocks]
+    sl, sr, sc = (statistics.pstdev(x) for x in (lefts, rights, centers))
+    best = min(sl, sr, sc)
+    if best == sr and sr + 1e-6 < sl:
+        return "right"
+    if best == sc and sc + 1e-6 < sl:
+        return "center"
+    return "left"
+
+
+def _slug(text: str, used: set[str], index: int) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", (text or "").strip().lower()).strip("_")
+    base = re.sub(r"_+", "_", base)[:40] or f"field_{index}"
+    name = base
+    i = 2
+    while name in used:
+        name = f"{base}_{i}"
+        i += 1
+    used.add(name)
+    return name
+
+
+def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / max(area_a + area_b - inter, 1e-6)
+
+
+def detect_blocks(
+    pdf_bytes: bytes,
+    enable_ocr: bool = False,
+    ocr_dpi: int = 220,
+    ocr_min_conf: float = 0.4,
+) -> tuple[list[DetectedBlock], list[str]]:
+    """Return (blocks, warnings). Warnings are non-fatal notes such as rasterized-text pages.
+
+    When ``enable_ocr`` and the OCR extra is installed, pages flagged as rasterized (near-full-page
+    image + little live text) are OCR'd to recover the baked-in fields as low-confidence, reviewable
+    blocks. OCR never runs on text-live pages.
+    """
+    doc = pdfium.PdfDocument(pdf_bytes)
+    page_fonts = _page_font_lists(pdf_bytes)
+    blocks: list[DetectedBlock] = []
+    warnings: list[str] = []
+    used: set[str] = set()
+    try:
+        for pidx in range(len(doc)):
+            page = doc[pidx]
+            pw, ph = page.get_size()
+            page_area = max(pw * ph, 1.0)
+            fonts_here = page_fonts[pidx] if pidx < len(page_fonts) else []
+            single_font = fonts_here[0] if len(fonts_here) == 1 else None
+
+            textpage = page.get_textpage()
+            glyphs: list[_Glyph] = []
+            images: list[tuple[float, float, float, float]] = []
+            try:
+                for obj in page.get_objects(
+                    filter=(pdfium_c.FPDF_PAGEOBJ_TEXT, pdfium_c.FPDF_PAGEOBJ_IMAGE), max_depth=6
+                ):
+                    try:
+                        left, bottom, right, top = obj.get_pos()
+                    except Exception:
+                        continue
+                    if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT:
+                        try:
+                            text = textpage.get_text_bounded(
+                                left=left, bottom=bottom, right=right, top=top
+                            ).strip()
+                        except Exception:
+                            text = ""
+                        if not text:
+                            continue
+                        glyphs.append(
+                            _Glyph(left, bottom, right, top, text,
+                                   _effective_size(obj, top - bottom) or 0.0,
+                                   _font_name(obj), _fill_color(obj))
+                        )
+                    else:
+                        images.append((left, bottom, right, top))
+            finally:
+                textpage.close()
+
+            # render the page once (top-left origin, y down): used to read each text line's true
+            # visual colour, and reused below for OCR gap-fill. The content-stream fill operator is
+            # unreliable for white/clipping/overprinted glyphs, so colour comes from the raster.
+            detect_scale = ocr_dpi / 72.0
+            try:
+                pil_r = page.render(scale=detect_scale).to_pil().convert("RGB")
+            except Exception:
+                log.exception("detect render failed on page %d", pidx)
+                pil_r = None
+
+            def _rect_color(rect: Rect, fallback: Color | None) -> Color | None:
+                c = _sample_text_color(
+                    pil_r, rect.x * detect_scale, rect.y * detect_scale,
+                    (rect.x + rect.w) * detect_scale, (rect.y + rect.h) * detect_scale,
+                )
+                return c or fallback
+
+            # text lines → blocks
+            line_blocks = _cluster_text_lines(glyphs)
+            align = _infer_align(line_blocks)
+            for i, lb in enumerate(line_blocks):
+                rect = Rect(x=round(lb.left, 2), y=round(ph - lb.top, 2),
+                            w=round(lb.right - lb.left, 2), h=round(lb.top - lb.bottom, 2))
+                if rect.w <= _MIN_W or rect.h <= _MIN_H:
+                    continue
+                font = lb.font or single_font
+                issues: list[str] = []
+                if lb.font:
+                    conf = _CONF_TEXT
+                elif single_font:
+                    conf = _CONF_TEXT_FONT_FALLBACK
+                    issues.append("font_from_resources")
+                elif fonts_here:
+                    conf = _CONF_TEXT_AMBIGUOUS
+                    issues.append("font_ambiguous:" + ",".join(fonts_here[:4]))
+                else:
+                    conf = _CONF_TEXT_AMBIGUOUS
+                    issues.append("no_font_file")
+                blocks.append(DetectedBlock(
+                    id=uuid.uuid4().hex[:12], name=_slug(lb.text, used, i), kind="text", page=pidx,
+                    rect=rect, text=lb.text, font=font, size=lb.size or None,
+                    color=_rect_color(rect, lb.color),
+                    align=align, confidence=round(conf, 2), source="vector", issues=issues,
+                ))
+
+            # images: keep only plausible editable placeholders (not full-bleed / not decorative)
+            has_fullbleed = False
+            for (left, bottom, right, top) in images:
+                area = max((right - left) * (top - bottom), 0.0)
+                frac = area / page_area
+                if frac >= _FULLBLEED_FRAC:
+                    has_fullbleed = True
+                if frac >= _BG_IMAGE_AREA_FRAC or frac <= _DECOR_IMAGE_AREA_FRAC:
+                    continue  # background or decoration — not an editable block
+                rect = Rect(x=round(left, 2), y=round(ph - top, 2),
+                            w=round(right - left, 2), h=round(top - bottom, 2))
+                if rect.w <= _MIN_W or rect.h <= _MIN_H:
+                    continue
+                blocks.append(DetectedBlock(
+                    id=uuid.uuid4().hex[:12], name=_slug("image", used, len(blocks)), kind="image",
+                    page=pidx, rect=rect, confidence=_CONF_IMAGE, issues=["review_image"],
+                ))
+
+            # rasterized text: a near-full-page image with very little live text means fields are
+            # likely baked into the artwork. Recover them with OCR when enabled; otherwise flag.
+            page_text_boxes = [
+                (b.rect.x, b.rect.y, b.rect.x + b.rect.w, b.rect.y + b.rect.h)
+                for b in blocks if b.page == pidx and b.kind == "text"
+            ]
+            text_block_count = len(page_text_boxes)
+            # OCR gap-fill: on any page with a full-bleed/background image, recover text baked into the
+            # artwork (e.g. an address rasterized into the photo) that live-text detection missed — not
+            # only on sparse-text pages. OCR lines that overlap a live block are dropped as duplicates.
+            if has_fullbleed and enable_ocr and ocr.available():
+                recovered = 0
+                try:
+                    pil = pil_r if pil_r is not None else page.render(scale=ocr_dpi / 72).to_pil()
+                    ocr_lines = ocr.recover_page_text(pil, pw, ph, ocr_min_conf)
+                except Exception:
+                    log.exception("OCR render/recognize failed on page %d", pidx)
+                    ocr_lines = []
+                for ln in ocr_lines:
+                    if ln.w <= _MIN_W or ln.h <= _MIN_H:
+                        continue
+                    obox = (ln.x, ln.y, ln.x + ln.w, ln.y + ln.h)
+                    if any(_iou(obox, tb) >= _OCR_DEDUP_IOU for tb in page_text_boxes):
+                        continue  # already captured as live text
+                    page_text_boxes.append(obox)
+                    issues = ["ocr"]
+                    if single_font:
+                        issues.append("font_from_resources")
+                    rect = Rect(x=ln.x, y=ln.y, w=ln.w, h=ln.h)
+                    blocks.append(DetectedBlock(
+                        id=uuid.uuid4().hex[:12], name=_slug(ln.text, used, len(blocks)),
+                        kind="text", page=pidx, rect=rect,
+                        text=ln.text, font=single_font, size=ln.size or None,
+                        color=_rect_color(rect, None),
+                        align=align, confidence=round(min(ln.confidence, _CONF_OCR_CAP), 2),
+                        source="ocr", issues=issues,
+                    ))
+                    recovered += 1
+                if recovered:
+                    warnings.append(
+                        f"page {pidx}: {recovered} field(s) recovered by OCR from rasterized "
+                        "artwork (low confidence — please review text and position)"
+                    )
+            elif has_fullbleed and text_block_count <= _SPARSE_TEXT_BLOCKS:
+                warnings.append(
+                    f"page {pidx}: image-heavy with only {text_block_count} live text block(s); "
+                    "some fields may be rasterized into the artwork"
+                    " (enable the OCR extra to recover them)"
+                )
+        return blocks, warnings
+    finally:
+        doc.close()
+
+
+# ── optional clean-background validation ────────────────────────────────────
+def validate_clean_background(
+    work_pdf: bytes, clean_pdf: bytes, exported_blocks, tol_pt: float, diff_max: float,
+) -> tuple[bool, str]:
+    """Confirm a supplied clean-background PDF lines up with the working artwork before the export
+    injects blocks straight onto it: same page count, matching page sizes (within ``tol_pt``), and a
+    low raster difference *outside* the editable block rects (where the two should be identical — the
+    clean copy differs only where the placeholder text was removed). Returns (ok, reason)."""
+    a = pdfium.PdfDocument(work_pdf)
+    b = pdfium.PdfDocument(clean_pdf)
+    try:
+        if len(a) != len(b):
+            return False, f"page count differs (artwork {len(a)}, clean background {len(b)})"
+        rects_by_page: dict[int, list] = {}
+        for blk in exported_blocks:
+            rects_by_page.setdefault(blk.page, []).append(blk.rect)
+        dpi = 100.0
+        scale = dpi / 72.0
+        for i in range(len(a)):
+            aw, ah = a[i].get_size()
+            bw, bh = b[i].get_size()
+            if abs(aw - bw) > tol_pt or abs(ah - bh) > tol_pt:
+                return False, (f"page {i} size differs (artwork {aw:.0f}×{ah:.0f}pt, "
+                               f"clean {bw:.0f}×{bh:.0f}pt)")
+            ia = a[i].render(scale=scale).to_pil().convert("L")
+            ib = b[i].render(scale=scale).to_pil().convert("L")
+            if ia.size != ib.size:
+                ib = ib.resize(ia.size)
+            W, H = ia.size
+            masks = []
+            for r in rects_by_page.get(i, []):
+                masks.append((int(r.x * scale), int(r.y * scale),
+                              int((r.x + r.w) * scale), int((r.y + r.h) * scale)))
+            pa, pb = ia.load(), ib.load()
+            tot = 0.0
+            cnt = 0
+            step = max(1, int((W * H / 20000) ** 0.5)) if W * H > 20000 else 1
+            for yy in range(0, H, step):
+                for xx in range(0, W, step):
+                    if any(mx0 <= xx <= mx1 and my0 <= yy <= my1 for (mx0, my0, mx1, my1) in masks):
+                        continue
+                    tot += abs(pa[xx, yy] - pb[xx, yy]) / 255.0
+                    cnt += 1
+            if cnt and (tot / cnt) > diff_max:
+                return False, (f"page {i}: clean background differs from the artwork outside the text "
+                               f"areas (mean diff {tot / cnt:.2f} > {diff_max}) — is it the right file?")
+        return True, ""
+    finally:
+        a.close()
+        b.close()
+
+
+# ── preview rendering ──────────────────────────────────────────────────────
+def render_page_png(pdf_bytes: bytes, page_index: int, dpi: int) -> tuple[bytes, int, int]:
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        page = doc[page_index]
+        pil = page.render(scale=dpi / 72).to_pil().convert("RGB")
+        buf = io.BytesIO()
+        pil.save(buf, format="PNG")
+        return buf.getvalue(), pil.width, pil.height
+    finally:
+        doc.close()

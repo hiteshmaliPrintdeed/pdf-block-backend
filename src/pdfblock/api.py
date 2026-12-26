@@ -1,0 +1,235 @@
+"""FastAPI surface the UI clone drives. Thin: it mints presigned URLs, stores state, and enqueues
+Celery tasks. All heavy work runs in the worker.
+
+Run:  uvicorn pdfblock.api:app --port 8070 --reload
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from . import jobstore, processing, storage
+from .config import get_settings
+from .contracts import DetectedBlock, Document, ExportJob, FontAsset
+from .fonts import InvalidFont, normalize_font
+from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
+from .tasks import export_document, process_document
+
+app = FastAPI(title="PDF Block Builder API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    try:
+        storage.ensure_bucket()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"ok": True}
+
+
+# ── documents ──────────────────────────────────────────────────────────────
+class CreateDocumentReq(BaseModel):
+    filename: str
+
+
+@app.post("/documents")
+def create_document(req: CreateDocumentReq) -> dict:
+    from .ingest import detect_kind
+
+    doc_id = uuid.uuid4().hex[:12]
+    kind = detect_kind(req.filename, b"")
+    input_key = f"documents/{doc_id}/input/{req.filename}"
+    doc = Document(id=doc_id, filename=req.filename, kind=kind, input_key=input_key)
+    jobstore.save_document(doc)
+    return {"document_id": doc_id, "upload": {"method": "PUT", "url": storage.presigned_put(input_key)}}
+
+
+@app.post("/documents/{doc_id}/ingested")
+def document_ingested(doc_id: str) -> Document:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    process_document.delay(doc_id)
+    return doc
+
+
+def _document_view(doc: Document) -> dict:
+    data = doc.model_dump()
+    data["preview_urls"] = [
+        {"page": p.page, "url": storage.presigned_get(p.key), "width_px": p.width_px, "height_px": p.height_px}
+        for p in doc.previews
+    ]
+    return data
+
+
+@app.get("/documents/{doc_id}")
+def get_document(doc_id: str) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    return _document_view(doc)
+
+
+@app.get("/documents/{doc_id}/preview")
+def document_preview(doc_id: str, page: int = 0) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    pv = next((p for p in doc.previews if p.page == page), None)
+    if pv is None:
+        raise HTTPException(404, "preview not ready")
+    return {"url": storage.presigned_get(pv.key), "width_px": pv.width_px, "height_px": pv.height_px}
+
+
+class SaveBlocksReq(BaseModel):
+    blocks: list[DetectedBlock]
+
+
+@app.put("/documents/{doc_id}/blocks")
+def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    doc.blocks = req.blocks
+    jobstore.save_document(doc)
+    return {"saved": len(req.blocks)}
+
+
+# ── optional clean background ───────────────────────────────────────────────
+class CleanBackgroundReq(BaseModel):
+    filename: str
+
+
+@app.post("/documents/{doc_id}/clean-background")
+def create_clean_background(doc_id: str, req: CleanBackgroundReq) -> dict:
+    """Optional: begin an upload of a text-free version of the artwork. When supplied and validated,
+    the export injects blocks straight onto it (no masking). The app works without it."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    key = f"documents/{doc_id}/clean_background/{req.filename}"
+    doc.clean_background_key = key
+    doc.clean_background_ok = False
+    jobstore.save_document(doc)
+    return {"upload": {"method": "PUT", "url": storage.presigned_put(key)}}
+
+
+@app.post("/documents/{doc_id}/clean-background/registered")
+def register_clean_background(doc_id: str) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if not doc.clean_background_key:
+        raise HTTPException(404, "no clean background uploaded for this document")
+    if not doc.normalized_key:
+        raise HTTPException(409, "document not analyzed yet")
+    raw = storage.get_bytes(doc.clean_background_key)
+    kind = detect_kind(doc.clean_background_key.rsplit("/", 1)[-1], raw)
+    if kind == "idml":
+        raise HTTPException(422, "clean background must be a PDF or PDF-compatible AI, not IDML")
+    try:
+        clean_pdf = normalize_to_pdf(kind, raw)
+    except UnsupportedInput as e:
+        raise HTTPException(422, str(e)) from e
+    work = storage.get_bytes(doc.normalized_key)
+    cfg = get_settings()
+    exported = [b for b in doc.blocks if b.exported]
+    ok, reason = processing.validate_clean_background(
+        work, clean_pdf, exported, cfg.clean_bg_align_tol, cfg.clean_bg_diff_max,
+    )
+    if ok:
+        norm_key = f"documents/{doc_id}/clean_background/normalized.pdf"
+        storage.put_bytes(norm_key, clean_pdf, "application/pdf")
+        doc.clean_background_key = norm_key
+    doc.clean_background_ok = ok
+    jobstore.save_document(doc)
+    if not ok:
+        raise HTTPException(422, f"clean background rejected: {reason}")
+    return {"ok": True, "clean_background_key": doc.clean_background_key}
+
+
+# ── export ─────────────────────────────────────────────────────────────────
+@app.post("/documents/{doc_id}/export")
+def start_export(doc_id: str) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if doc.status != "ready":
+        raise HTTPException(409, f"document not ready (status={doc.status})")
+    job = ExportJob(id=uuid.uuid4().hex[:12], document_id=doc_id)
+    jobstore.save_export(job)
+    export_document.delay(job.id)
+    return {"job_id": job.id}
+
+
+@app.get("/exports/{job_id}")
+def get_export(job_id: str) -> dict:
+    job = jobstore.get_export(job_id)
+    if job is None:
+        raise HTTPException(404, "export not found")
+    data = job.model_dump()
+    data["download_url"] = storage.presigned_get(job.result_key) if job.result_key else None
+    return data
+
+
+# ── fonts ──────────────────────────────────────────────────────────────────
+class CreateFontReq(BaseModel):
+    filename: str
+
+
+@app.post("/fonts")
+def create_font(req: CreateFontReq) -> dict:
+    font_id = uuid.uuid4().hex[:12]
+    upload_key = f"fonts/uploads/{font_id}/{req.filename}"
+    # stash the upload key on a placeholder so /registered knows where to read it
+    jobstore._r().set(f"fontupload:{font_id}", upload_key)  # noqa: SLF001
+    return {"font_id": font_id, "upload": {"method": "PUT", "url": storage.presigned_put(upload_key)}}
+
+
+@app.post("/fonts/{font_id}/registered")
+def register_font(font_id: str) -> FontAsset:
+    upload_key = jobstore._r().get(f"fontupload:{font_id}")  # noqa: SLF001
+    if not upload_key:
+        raise HTTPException(404, "no pending upload for this font id")
+    raw = storage.get_bytes(upload_key)
+    try:
+        ttf, meta = normalize_font(raw)
+    except InvalidFont as e:
+        raise HTTPException(422, str(e)) from e
+    key = f"fonts/library/{font_id}.{meta.ext}"
+    storage.put_bytes(key, ttf, "font/ttf")
+    font = FontAsset(
+        id=font_id, family=meta.family, style=meta.style, postscript_name=meta.postscript_name,
+        key=key, source="upload", glyph_count=meta.glyph_count, units_per_em=meta.units_per_em,
+    )
+    jobstore.save_font(font)
+    return font
+
+
+@app.get("/fonts")
+def list_fonts() -> list[FontAsset]:
+    return jobstore.list_fonts()
+
+
+@app.get("/fonts/{font_id}")
+def get_font(font_id: str) -> dict:
+    font = jobstore.get_font(font_id)
+    if font is None:
+        raise HTTPException(404, "font not found")
+    data = font.model_dump()
+    data["download_url"] = storage.presigned_get(font.key)
+    return data

@@ -1,0 +1,28 @@
+# Local dev dependencies for the PDF Block Builder backend: MinIO (S3-compatible) + Redis.
+# Ports are offset from the graphx e2e stack to avoid clashes.
+services:
+  minio:
+    # minio/minio on Docker Hub is access-restricted; use the Bitnami image graphx already pulls.
+    image: bitnamilegacy/minio:2025.4.22
+    container_name: pdfblock-minio
+    ports:
+      - "9100:9000" # S3 API
+      - "9101:9001" # Web console
+    environment:
+      MINIO_ROOT_USER: pdfblock
+      MINIO_ROOT_PASSWORD: pdfblock-secret
+      MINIO_DEFAULT_BUCKETS: pdfblock
+    volumes:
+      - pdfblock_minio:/bitnami/minio/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: pdfblock-redis
+    ports:
+      - "6381:6379"
+    volumes:
+      - pdfblock_redis:/data
+
+volumes:
+  pdfblock_minio:
+  pdfblock_redis:
