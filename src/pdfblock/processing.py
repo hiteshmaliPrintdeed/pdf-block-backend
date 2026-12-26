@@ -540,6 +540,12 @@ def detect_blocks(
                     "some fields may be rasterized into the artwork"
                     " (enable the OCR extra to recover them)"
                 )
+        # Freeze each block's cleanup geometry at detection: cleanup removes/repairs at origin_rect,
+        # while a later UI move only changes rect (the OPS placement), so moving a field never shifts
+        # or re-exposes the artwork the cleanup already cleared.
+        for b in blocks:
+            if b.origin_rect is None:
+                b.origin_rect = b.rect
         return blocks, warnings
     finally:
         doc.close()

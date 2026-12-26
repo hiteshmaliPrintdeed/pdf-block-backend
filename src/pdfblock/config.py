@@ -30,9 +30,8 @@ class Settings(BaseSettings):
     ocr_dpi: int = 220
     ocr_min_confidence: float = 0.4
 
-    # placeholder cleanup (export): content-aware patch + alignment validation
-    patch_dpi: int = 300            # resolution the content-aware background patch is embedded at
-    patch_variance_max: float = 0.055  # a neighbour strip above/below this normalized luminance variance is "busy"
+    # placeholder cleanup (export): structural removal + glyph-level inpainting of baked residual
+    cleanup_dpi: int = 300          # DPI for rendering glyph masks and the covering-image repair
     clean_bg_align_tol: float = 2.0    # max page-size mismatch (pt) accepted for a supplied clean background
     clean_bg_diff_max: float = 0.18    # max mean raster diff outside block rects for clean-bg to be accepted
 

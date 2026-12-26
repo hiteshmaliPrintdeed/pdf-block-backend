@@ -102,10 +102,11 @@ def export_document(export_id: str) -> None:
             for b in exported:
                 b.cleanup = "clean_bg"
         else:
-            # 2/4/5) remove editable vector text, else content-aware patch, else flag for review.
+            # 2/4/5) structural per-glyph removal of editable/clipping text, glyph-level inpainting of
+            # any baked residual, else flag for review (never a visible rectangle).
             substrate, cleanup_warnings = blocks_mod.clean_placeholders(
-                pdf_bytes, doc.blocks, page_heights,
-                patch_dpi=cfg.patch_dpi, variance_max=cfg.patch_variance_max,
+                pdf_bytes, doc.blocks, doc.pages,
+                protected_regions=doc.protected_regions, dpi=float(cfg.cleanup_dpi),
             )
             for w in cleanup_warnings:
                 log.info("export %s: %s", export_id, w)
