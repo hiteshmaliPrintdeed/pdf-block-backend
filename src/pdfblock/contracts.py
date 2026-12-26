@@ -142,8 +142,11 @@ class Document(BaseModel):
     previews: list[PagePreview] = Field(default_factory=list)
     # Extra render variants for the staff before/after comparison view, keyed by variant name
     # ("cleaned" = the substrate after placeholder removal/repair; "personalized" = blocks injected).
-    # "original" is served from ``previews``. Populated by the export task.
+    # "original" is served from ``previews``. The export task stores the source PDFs below; the preview
+    # endpoint renders + caches each page's PNG here lazily on first view (cleared on every re-export).
     variant_previews: dict[str, list[PagePreview]] = Field(default_factory=dict)
+    substrate_key: Optional[str] = None   # cleaned artwork PDF (source for the "cleaned" variant)
+    block_pdf_key: Optional[str] = None   # blocks-injected PDF (source for the "personalized" variant)
     # Artwork that must never be inpainted (logos, vehicles, faces, brand art), in PDF points, top-left
     # origin, keyed by page via ``page``. A cleanup mask that touches one of these forces manual review.
     protected_regions: list["ProtectedRegion"] = Field(default_factory=list)

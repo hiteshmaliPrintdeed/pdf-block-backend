@@ -115,19 +115,13 @@ def export_document(export_id: str) -> None:
             for w in cleanup_warnings:
                 log.info("export %s: %s", export_id, w)
 
-        # Diagnostic "cleaned" preview (allowed even when the export is gated — S2): render the substrate
-        # so staff can inspect the repair in the comparison view before any ZIP is produced.
-        try:
-            dpi = get_settings().preview_dpi
-            cleaned_pvs: list[PagePreview] = []
-            for pidx in range(doc.page_count):
-                png, w, h = processing.render_page_png(substrate, pidx, dpi)
-                key = f"documents/{doc.id}/cleaned_p{pidx}.png"
-                storage.put_bytes(key, png, "image/png")
-                cleaned_pvs.append(PagePreview(page=pidx, width_px=w, height_px=h, key=key, dpi=dpi))
-            doc.variant_previews["cleaned"] = cleaned_pvs
-        except Exception:
-            log.exception("cleaned preview render failed for export %s", export_id)
+        # Store the cleaned substrate PDF (cheap — bytes already in hand). The "cleaned" comparison preview
+        # is rendered lazily from this on first view (S2 diagnostic), not eagerly on every export. Clearing
+        # variant_previews invalidates any PNGs cached from a previous export of an older substrate.
+        doc.substrate_key = f"documents/{doc.id}/substrate.pdf"
+        storage.put_bytes(doc.substrate_key, substrate, "application/pdf")
+        doc.block_pdf_key = None
+        doc.variant_previews = {}
 
         # ── export gate (S2): never inject customer text over a placeholder that is still visible. A
         # block that could not be cleaned (requires_review) or whose classification is unresolved
@@ -152,18 +146,9 @@ def export_document(export_id: str) -> None:
         block_pdf = blocks_mod.inject_blocks(substrate, doc.blocks, page_heights)
         fonts = blocks_mod.extract_embedded_fonts(pdf_bytes)
 
-        # "personalized" preview variant (blocks injected) for the comparison view
-        try:
-            dpi = get_settings().preview_dpi
-            pers_pvs: list[PagePreview] = []
-            for pidx in range(doc.page_count):
-                png, w, h = processing.render_page_png(block_pdf, pidx, dpi)
-                key = f"documents/{doc.id}/personalized_p{pidx}.png"
-                storage.put_bytes(key, png, "image/png")
-                pers_pvs.append(PagePreview(page=pidx, width_px=w, height_px=h, key=key, dpi=dpi))
-            doc.variant_previews["personalized"] = pers_pvs
-        except Exception:
-            log.exception("personalized preview render failed for export %s", export_id)
+        # Store the injected PDF (cheap); the "personalized" comparison preview renders lazily from it.
+        doc.block_pdf_key = f"documents/{doc.id}/block.pdf"
+        storage.put_bytes(doc.block_pdf_key, block_pdf, "application/pdf")
         jobstore.save_document(doc)  # persist per-block cleanup method + any review flags
 
         zbuf = io.BytesIO()

@@ -16,7 +16,7 @@ from typing import Optional
 
 from . import classify, jobstore, processing, storage
 from .config import get_settings
-from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset
+from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview
 from .fonts import InvalidFont, normalize_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
 from .tasks import export_document, process_document
@@ -86,13 +86,43 @@ def get_document(doc_id: str) -> dict:
     return _document_view(doc)
 
 
+# Which stored PDF backs each lazily-rendered comparison variant.
+_VARIANT_SOURCE = {"cleaned": "substrate_key", "personalized": "block_pdf_key"}
+
+
+def _render_variant_page(doc: Document, variant: str, page: int) -> Optional[PagePreview]:
+    """Render + cache one page of a comparison variant on first view (lazy). Returns None if the source
+    PDF for the variant does not exist yet (no export has produced it)."""
+    src_key = getattr(doc, _VARIANT_SOURCE[variant], None)
+    if not src_key:
+        return None
+    try:
+        pdf_bytes = storage.get_bytes(src_key)
+    except Exception:
+        return None
+    dpi = get_settings().preview_dpi
+    png, w, h = processing.render_page_png(pdf_bytes, page, dpi)
+    key = f"documents/{doc.id}/{variant}_p{page}.png"
+    storage.put_bytes(key, png, "image/png")
+    pv = PagePreview(page=page, width_px=w, height_px=h, key=key, dpi=dpi)
+    doc.variant_previews.setdefault(variant, []).append(pv)
+    jobstore.save_document(doc)
+    return pv
+
+
 @app.get("/documents/{doc_id}/preview")
 def document_preview(doc_id: str, page: int = 0, variant: str = "original") -> dict:
     doc = jobstore.get_document(doc_id)
     if doc is None:
         raise HTTPException(404, "document not found")
-    pvs = doc.previews if variant == "original" else doc.variant_previews.get(variant, [])
-    pv = next((p for p in pvs if p.page == page), None)
+    if variant == "original":
+        pv = next((p for p in doc.previews if p.page == page), None)
+    else:
+        if variant not in _VARIANT_SOURCE:
+            raise HTTPException(422, f"unknown variant {variant}")
+        pv = next((p for p in doc.variant_previews.get(variant, []) if p.page == page), None)
+        if pv is None:
+            pv = _render_variant_page(doc, variant, page)  # lazy render + cache on first view
     if pv is None:
         raise HTTPException(404, f"preview not ready (variant={variant})")
     return {"url": storage.presigned_get(pv.key), "width_px": pv.width_px, "height_px": pv.height_px,
