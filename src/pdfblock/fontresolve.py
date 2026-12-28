@@ -156,13 +156,34 @@ def _required_chars(texts: list[str]) -> str:
     return "".join(sorted(chars))
 
 
-def _match_library(family: str, style: str, library: list[FontAsset]) -> Optional[FontAsset]:
+def _ps_slug(name: str) -> str:
+    """Normalized PostScript-name key: subset prefix stripped, punctuation and case removed."""
+    return _slug(_SUBSET_RE.sub("", (name or "").lstrip("/")))
+
+
+def _match_library(
+    family: str, style: str, ps_name: str, library: list[FontAsset]
+) -> Optional[FontAsset]:
+    """Find a library font for a requirement.
+
+    Primary signal is the normalized (family, style) identity. But a PDF BaseFont often abbreviates
+    the style (``HelveticaLTStd-BoldCond``) while the font's own name table spells it out
+    (``Helvetica LT Std`` / ``Bold Condensed``), so those identities disagree even for the same font.
+    A PostScript-name match (``HelveticaLTStd-BoldCond`` on both sides, punctuation/case-folded) is
+    therefore accepted as an equivalent signal. Valid fonts win over invalid ones.
+    """
     want = identity_key(family, style)
-    valid = [f for f in library if identity_key(f.family, f.style) == want and f.valid]
+    want_ps = _ps_slug(ps_name)
+    cands: list[FontAsset] = []
+    for f in library:
+        if identity_key(f.family, f.style) == want:
+            cands.append(f)
+        elif want_ps and _ps_slug(getattr(f, "postscript_name", "") or "") == want_ps:
+            cands.append(f)
+    valid = [f for f in cands if f.valid]
     if valid:
         return valid[0]
-    any_match = [f for f in library if identity_key(f.family, f.style) == want]
-    return any_match[0] if any_match else None
+    return cands[0] if cands else None
 
 
 def resolve_requirements(
@@ -223,8 +244,8 @@ def resolve_requirements(
         if embedded_full_bytes is not None:
             status, source = "satisfied", "embedded_full"
         else:
-            # (2) library auto-match
-            match = _match_library(g["family"], g["style"], library)
+            # (2) library auto-match (identity, or PostScript-name equivalence)
+            match = _match_library(g["family"], g["style"], display, library)
             if match is not None:
                 if not match.valid:
                     reasons.append("library_font_invalid")
