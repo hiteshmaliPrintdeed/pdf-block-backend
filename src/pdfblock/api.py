@@ -20,7 +20,7 @@ from .config import get_settings
 from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview, Rect
 from .fonts import InvalidFont, normalize_font, validate_stored_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
-from .tasks import export_document, process_document
+from .tasks import export_document, process_document, rebuild_substrate
 
 app = FastAPI(title="PDF Block Builder API")
 app.add_middleware(
@@ -134,6 +134,27 @@ class SaveBlocksReq(BaseModel):
     blocks: list[DetectedBlock]
 
 
+def _cleanup_signature(blocks: list[DetectedBlock]) -> frozenset:
+    """What the cleaned substrate depends on: the exported/protected set at each block's frozen
+    origin_rect. Unchanged by a move/resize of ``rect`` (cleanup runs at origin_rect), so comparing
+    this before/after a save tells us whether the substrate must be rebuilt."""
+    out = set()
+    for b in blocks:
+        r = b.origin_rect or b.rect
+        out.add((b.id, bool(b.exported), bool(b.protected),
+                 round(r.x, 1), round(r.y, 1), round(r.w, 1), round(r.h, 1)))
+    return frozenset(out)
+
+
+def _invalidate_cleaned(doc: Document) -> None:
+    """Drop the cleaned substrate + its cached previews so a background rebuild regenerates them
+    (the caller enqueues ``rebuild_substrate`` after saving)."""
+    doc.substrate_key = None
+    doc.variant_previews.pop("cleaned", None)
+    doc.variant_previews.pop("personalized", None)
+    doc.block_pdf_key = None
+
+
 _MIN_BLOCK_DIM_PT = 2.0  # smallest allowed block side (pt) — never persist a zero/negative box
 
 
@@ -156,6 +177,7 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
     doc = jobstore.get_document(doc_id)
     if doc is None:
         raise HTTPException(404, "document not found")
+    before_sig = _cleanup_signature(doc.blocks)
     prior = {b.id: b for b in doc.blocks}
     for b in req.blocks:
         # Freeze cleanup geometry: keep origin_rect at the detected position even if the client
@@ -174,7 +196,15 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
     # later export/Compare re-injects at the new geometry; the cleaned preview stays valid.
     doc.variant_previews.pop("personalized", None)
     doc.block_pdf_key = None
-    jobstore.save_document(doc)
+    if _cleanup_signature(doc.blocks) != before_sig:
+        # The cleaned set changed (e.g. "Export to OPS" toggled) → the substrate is stale. Drop it +
+        # its cleaned preview and rebuild in the background so the editor backdrop catches up.
+        doc.substrate_key = None
+        doc.variant_previews.pop("cleaned", None)
+        jobstore.save_document(doc)
+        rebuild_substrate.delay(doc_id)
+    else:
+        jobstore.save_document(doc)
     return {"saved": len(req.blocks)}
 
 
@@ -220,7 +250,9 @@ def reclassify_block(doc_id: str, block_id: str, req: ReclassifyReq) -> dict:
         b.detected_role = b.content_role
     _apply_role(b, req.content_role, req.editable, req.protected, overridden=True)
     doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    _invalidate_cleaned(doc)  # role/protection change alters the cleaned set → rebuild the substrate
     jobstore.save_document(doc)
+    rebuild_substrate.delay(doc_id)
     return _document_view(doc)
 
 
@@ -234,7 +266,9 @@ def reset_block(doc_id: str, block_id: str) -> dict:
     role = b.detected_role or b.content_role or "dynamic_text"
     _apply_role(b, role, None, None, overridden=False)
     doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    _invalidate_cleaned(doc)
     jobstore.save_document(doc)
+    rebuild_substrate.delay(doc_id)
     return _document_view(doc)
 
 
@@ -248,7 +282,9 @@ def reset_all_blocks(doc_id: str) -> dict:
         if b.role_overridden and b.detected_role:
             _apply_role(b, b.detected_role, None, None, overridden=False)
     doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    _invalidate_cleaned(doc)
     jobstore.save_document(doc)
+    rebuild_substrate.delay(doc_id)
     return _document_view(doc)
 
 

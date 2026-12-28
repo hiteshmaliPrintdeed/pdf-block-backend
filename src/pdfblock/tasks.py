@@ -19,6 +19,63 @@ from .config import get_settings
 log = logging.getLogger(__name__)
 
 
+def _build_substrate(doc, cfg) -> tuple[bytes, list[str]]:
+    """Run the cleanup ladder → store ``doc.substrate_key`` (the clean artwork the OPS blocks inject
+    onto), and drop the now-stale injected PDF + cached variant previews. Returns (substrate_bytes,
+    warnings). Mutates per-block cleanup flags. Requires ``doc.normalized_key``.
+
+    Shared by export and by the editor: cleanup always runs at each block's frozen ``origin_rect``, so
+    the substrate is invariant across a move/resize — it only needs rebuilding when the exported /
+    protected set changes.
+    """
+    if not doc.normalized_key:
+        raise RuntimeError("document not normalized")
+    pdf_bytes = storage.get_bytes(doc.normalized_key)
+    exported = [b for b in doc.blocks if b.exported]
+    warnings: list[str] = []
+    # Cleanup ladder — best-quality first:
+    if doc.clean_background_key and doc.clean_background_ok:
+        # 1) a validated clean-background artwork was supplied → inject directly, no masking.
+        substrate = storage.get_bytes(doc.clean_background_key)
+        for b in exported:
+            b.cleanup = "clean_bg"
+    elif doc.kind == "idml":
+        # 3) IDML → re-render the background with the editable frames omitted (nothing to mask).
+        raw = storage.get_bytes(doc.input_key)
+        exclude = {idml._frame_key(b.page, b.rect.x, b.rect.y) for b in exported}  # noqa: SLF001
+        substrate = idml.render_pdf(raw, exclude=exclude)
+        for b in exported:
+            b.cleanup = "clean_bg"
+    else:
+        # 2/4/5) structural per-glyph removal + glyph-level inpainting of baked residual, else review.
+        substrate, warnings = blocks_mod.clean_placeholders(
+            pdf_bytes, doc.blocks, doc.pages,
+            protected_regions=doc.protected_regions, dpi=float(cfg.cleanup_dpi),
+        )
+    # Store the cleaned substrate PDF; clear the injected PDF + cached variant PNGs so stale previews
+    # from an older substrate are dropped.
+    doc.substrate_key = f"documents/{doc.id}/substrate.pdf"
+    storage.put_bytes(doc.substrate_key, substrate, "application/pdf")
+    doc.block_pdf_key = None
+    doc.variant_previews = {}
+    return substrate, warnings
+
+
+@app.task(name="pdfblock.rebuild_substrate", queue="render")
+def rebuild_substrate(doc_id: str) -> None:
+    """Rebuild the cleaned substrate after an edit that changed the exported/protected set (the editor
+    uses it as its backdrop). A plain move/resize does NOT enqueue this — the substrate stays valid."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        return
+    try:
+        _build_substrate(doc, get_settings())
+        jobstore.save_document(doc)
+        log.info("rebuilt substrate for %s", doc_id)
+    except Exception:  # noqa: BLE001
+        log.exception("rebuild_substrate failed for %s", doc_id)
+
+
 @app.task(name="pdfblock.process_document", queue="ingest")
 def process_document(doc_id: str) -> None:
     doc = jobstore.get_document(doc_id)
@@ -71,6 +128,16 @@ def process_document(doc_id: str) -> None:
             previews.append(PagePreview(page=pidx, width_px=w, height_px=h, key=key, dpi=dpi))
         doc.previews = previews
 
+        # Build the cleaned substrate now so the editor can back the canvas with it (no "shadow" of the
+        # old baked text when a block is moved). Best-effort: on failure the editor falls back to the
+        # original preview and export rebuilds it anyway.
+        try:
+            _, cleanup_warnings = _build_substrate(doc, cfg)
+            for w in cleanup_warnings:
+                log.info("process %s: %s", doc_id, w)
+        except Exception:  # noqa: BLE001
+            log.exception("substrate build failed for %s (editor falls back to original)", doc_id)
+
         doc.status = "ready"
         doc.error = None
         jobstore.save_document(doc)
@@ -97,38 +164,13 @@ def export_document(export_id: str) -> None:
         pdf_bytes = storage.get_bytes(doc.normalized_key)
         page_heights = [p.height_pt for p in doc.pages]
         cfg = get_settings()
-        exported = [b for b in doc.blocks if b.exported]
 
-        # Cleanup ladder — produce the clean substrate the OPS blocks inject onto, best-quality first:
-        if doc.clean_background_key and doc.clean_background_ok:
-            # 1) a validated clean-background artwork was supplied → inject directly, no masking.
-            substrate = storage.get_bytes(doc.clean_background_key)
-            for b in exported:
-                b.cleanup = "clean_bg"
-        elif doc.kind == "idml":
-            # 3) IDML → re-render the background with the editable frames omitted (nothing to mask).
-            raw = storage.get_bytes(doc.input_key)
-            exclude = {idml._frame_key(b.page, b.rect.x, b.rect.y) for b in exported}  # noqa: SLF001
-            substrate = idml.render_pdf(raw, exclude=exclude)
-            for b in exported:
-                b.cleanup = "clean_bg"
-        else:
-            # 2/4/5) structural per-glyph removal of editable/clipping text, glyph-level inpainting of
-            # any baked residual, else flag for review (never a visible rectangle).
-            substrate, cleanup_warnings = blocks_mod.clean_placeholders(
-                pdf_bytes, doc.blocks, doc.pages,
-                protected_regions=doc.protected_regions, dpi=float(cfg.cleanup_dpi),
-            )
-            for w in cleanup_warnings:
-                log.info("export %s: %s", export_id, w)
-
-        # Store the cleaned substrate PDF (cheap — bytes already in hand). The "cleaned" comparison preview
-        # is rendered lazily from this on first view (S2 diagnostic), not eagerly on every export. Clearing
-        # variant_previews invalidates any PNGs cached from a previous export of an older substrate.
-        doc.substrate_key = f"documents/{doc.id}/substrate.pdf"
-        storage.put_bytes(doc.substrate_key, substrate, "application/pdf")
-        doc.block_pdf_key = None
-        doc.variant_previews = {}
+        # Cleanup ladder — produce the clean substrate the OPS blocks inject onto (shared with the
+        # editor's at-upload build). Rebuilds here so a reclassify/export-toggle since detection is
+        # reflected; the "cleaned"/"personalized" comparison previews re-render lazily from it.
+        substrate, cleanup_warnings = _build_substrate(doc, cfg)
+        for w in cleanup_warnings:
+            log.info("export %s: %s", export_id, w)
 
         # ── export gate (S2): never inject customer text over a placeholder that is still visible. A
         # block that could not be cleaned (requires_review) or whose classification is unresolved
