@@ -345,8 +345,13 @@ def _flag(b: DetectedBlock, reason: str) -> None:
 # Schema matched byte-for-byte against the user's real OPS exports (PDFSS/Acura_*.pdf):
 #   /Type=/Block always, /Subtype=/Text|/Image, /Name a Name object matching the dict key,
 #   /ID int, /Rect [llx lly urx ury] (bottom-left origin), /fillcolor+/strokecolor [/DeviceRGB [...]],
-#   /backgroundcolor+/bordercolor [/None], /fitmethod. Under /PieceInfo/PDFlib/Private/Blocks.
+#   /backgroundcolor+/bordercolor [/None], /fitmethod, and (text blocks) /position [x 50] — the
+#   horizontal anchor OnPrintShop reads for alignment. Under /PieceInfo/PDFlib/Private/Blocks.
 _FIT = {"asis": Name.nofit, "shrink": Name.auto, "cutoff": Name.clip}
+# OPS/PDFlib textline alignment is the x% of the /position anchor: 0 left, 50 center, 100 right
+# (matched against the real PDFSS exports; y stays 50 = vertical centre). Textline has no justify,
+# so justify anchors left.
+_POSITION_X = {"left": 0, "center": 50, "right": 100, "justify": 0}
 
 
 def _rgb(color) -> list[float] | None:
@@ -371,6 +376,7 @@ def _block_dict(b: DetectedBlock, page_h: float, block_id: int) -> Dictionary:
         fitmethod=_FIT.get(b.fitting, Name.auto),
     )
     if b.kind == "text":
+        d[Name.position] = Array([_POSITION_X.get(b.align, 0), 50])
         if b.font:
             d[Name.fontname] = String(b.font)
         if b.size:
