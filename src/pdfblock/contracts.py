@@ -119,6 +119,25 @@ class DetectedBlock(BaseModel):
     review_reasons: list[str] = Field(default_factory=list)  # human-readable reasons review is needed
 
 
+class FontRequirement(BaseModel):
+    """One font an editable-text group needs, and whether the server can supply a full, covering font.
+
+    ``key`` is a URL-safe normalized identity slug (``family__style``) and is exactly what
+    ``POST /documents/{id}/fonts/{req_key}/assign`` accepts. ``required_chars`` is the union of the
+    characters across the group's block text plus a baseline personalization set; coverage is checked
+    live against font bytes, never stored per-character.
+    """
+
+    key: str
+    display_name: str
+    block_ids: list[str] = Field(default_factory=list)
+    required_chars: str = ""
+    status: Literal["satisfied", "missing", "invalid"] = "missing"
+    source: Literal["embedded_full", "library", "uploaded", "none"] = "none"
+    font_id: Optional[str] = None
+    reasons: list[str] = Field(default_factory=list)
+
+
 class PagePreview(BaseModel):
     page: int
     width_px: int
@@ -150,6 +169,12 @@ class Document(BaseModel):
     # Artwork that must never be inpainted (logos, vehicles, faces, brand art), in PDF points, top-left
     # origin, keyed by page via ``page``. A cleanup mask that touches one of these forces manual review.
     protected_regions: list["ProtectedRegion"] = Field(default_factory=list)
+    # Required fonts for the editable-text blocks and whether the server can supply a full, covering
+    # font for every one (resolved after detection and re-resolved on each font upload). The export is
+    # hard-blocked until ``fonts_ready``. Defaults ready so a doc with no editable-text fonts, or whose
+    # fonts are all embedded-full / library-matched, exports with no prompt.
+    font_requirements: list["FontRequirement"] = Field(default_factory=list)
+    fonts_ready: bool = True
     warnings: list[str] = Field(default_factory=list)  # non-fatal detection notes (e.g. rasterized text)
     error: Optional[str] = None
 
@@ -163,6 +188,11 @@ class FontAsset(BaseModel):
     source: Literal["upload", "extracted"] = "upload"
     glyph_count: int = 0
     units_per_em: int = 0
+    # Integrity validation of the stored object (fonttools opens, glyph_count>0, unitsPerEm>0), set on
+    # register and refreshed by GET /fonts/validate. Coverage is checked live, not stored here.
+    valid: bool = True
+    validation_reasons: list[str] = Field(default_factory=list)
+    validated_at: Optional[str] = None
 
 
 class BlockedBlock(BaseModel):

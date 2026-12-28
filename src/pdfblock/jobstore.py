@@ -42,6 +42,16 @@ def list_fonts() -> list[FontAsset]:
     return sorted((f for f in out if f), key=lambda f: (f.family, f.style))
 
 
+def match_font(family: str, style: str) -> FontAsset | None:
+    """Library lookup by normalized (family, style) identity. Prefers a valid asset."""
+    from .fontresolve import identity_key
+
+    want = identity_key(family, style)
+    candidates = [f for f in list_fonts() if identity_key(f.family, f.style) == want]
+    valid = [f for f in candidates if f.valid]
+    return (valid or candidates or [None])[0]
+
+
 # ── export jobs ───────────────────────────────────────────────────────────
 def save_export(job: ExportJob) -> None:
     _r().set(f"export:{job.id}", job.model_dump_json())

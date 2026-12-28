@@ -6,6 +6,7 @@ Run:  uvicorn pdfblock.api:app --port 8070 --reload
 
 from __future__ import annotations
 
+import datetime
 import uuid
 
 from fastapi import FastAPI, HTTPException
@@ -14,10 +15,10 @@ from pydantic import BaseModel
 
 from typing import Optional
 
-from . import classify, jobstore, processing, storage
+from . import classify, fontresolve, jobstore, processing, storage
 from .config import get_settings
 from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview
-from .fonts import InvalidFont, normalize_font
+from .fonts import InvalidFont, normalize_font, validate_stored_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
 from .tasks import export_document, process_document
 
@@ -287,6 +288,14 @@ def start_export(doc_id: str) -> dict:
         for b in doc.blocks
         if b.content_role == "manual_review" or b.requires_review
     ]
+    # Font gate: re-resolve against the current library (a just-uploaded font should unblock) and refuse
+    # the export while any required font is unsatisfied, naming each missing font.
+    _resolve_doc_fonts(doc)
+    pre_blocked += [
+        {"block_id": r.key, "name": r.display_name, "reasons": ["missing font"] + r.reasons}
+        for r in doc.font_requirements
+        if r.status != "satisfied"
+    ]
     if pre_blocked:
         raise HTTPException(409, detail={
             "error": f"{len(pre_blocked)} block(s) need review before export",
@@ -332,11 +341,17 @@ def register_font(font_id: str) -> FontAsset:
         ttf, meta = normalize_font(raw)
     except InvalidFont as e:
         raise HTTPException(422, str(e)) from e
+    # Integrity-validate the normalized bytes before it joins the library; reject a broken upload.
+    ok, reasons = validate_stored_font(ttf)
+    if not ok:
+        raise HTTPException(422, f"font failed validation: {'; '.join(reasons)}")
     key = f"fonts/library/{font_id}.{meta.ext}"
     storage.put_bytes(key, ttf, "font/ttf")
     font = FontAsset(
         id=font_id, family=meta.family, style=meta.style, postscript_name=meta.postscript_name,
         key=key, source="upload", glyph_count=meta.glyph_count, units_per_em=meta.units_per_em,
+        valid=True, validation_reasons=[],
+        validated_at=datetime.datetime.now(datetime.UTC).isoformat(),
     )
     jobstore.save_font(font)
     return font
@@ -347,6 +362,27 @@ def list_fonts() -> list[FontAsset]:
     return jobstore.list_fonts()
 
 
+@app.get("/fonts/validate")
+def validate_library() -> list[dict]:
+    """Fetch each library FontAsset from S3 and run the integrity check, persisting the verdict.
+
+    Reports readable (valid) vs corrupt (invalid, with reasons) vs missing-in-S3.
+    """
+    report: list[dict] = []
+    for font in jobstore.list_fonts():
+        try:
+            data = storage.get_bytes(font.key)
+            ok, reasons = validate_stored_font(data)
+        except Exception:  # noqa: BLE001
+            ok, reasons = False, ["missing_in_s3"]
+        font.valid = ok
+        font.validation_reasons = reasons
+        font.validated_at = datetime.datetime.now(datetime.UTC).isoformat()
+        jobstore.save_font(font)
+        report.append({"id": font.id, "family": font.family, "valid": ok, "reasons": reasons})
+    return report
+
+
 @app.get("/fonts/{font_id}")
 def get_font(font_id: str) -> dict:
     font = jobstore.get_font(font_id)
@@ -355,3 +391,75 @@ def get_font(font_id: str) -> dict:
     data = font.model_dump()
     data["download_url"] = storage.presigned_get(font.key)
     return data
+
+
+# ── document font requirements ───────────────────────────────────────────────
+def _resolve_doc_fonts(doc: Document) -> None:
+    """Re-run font resolution for a document against the current library and update readiness."""
+    if not doc.normalized_key:
+        raise HTTPException(409, "document not analyzed yet")
+    pdf_bytes = storage.get_bytes(doc.normalized_key)
+    doc.font_requirements = fontresolve.resolve_requirements(
+        doc, pdf_bytes, jobstore.list_fonts(), lambda fa: storage.get_bytes(fa.key)
+    )
+    doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
+    jobstore.save_document(doc)
+
+
+@app.get("/documents/{doc_id}/fonts")
+def get_document_fonts(doc_id: str) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    return {
+        "font_requirements": [r.model_dump() for r in doc.font_requirements],
+        "fonts_ready": doc.fonts_ready,
+    }
+
+
+@app.post("/documents/{doc_id}/fonts/resolve")
+def resolve_document_fonts(doc_id: str) -> dict:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    _resolve_doc_fonts(doc)
+    return _document_view(doc)
+
+
+class AssignFontReq(BaseModel):
+    font_id: str
+
+
+@app.post("/documents/{doc_id}/fonts/{req_key}/assign")
+def assign_document_font(doc_id: str, req_key: str, req: AssignFontReq) -> dict:
+    """Staff override: bind a library/uploaded font to a requirement and re-validate coverage."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    requirement = next((r for r in doc.font_requirements if r.key == req_key), None)
+    if requirement is None:
+        raise HTTPException(404, "font requirement not found")
+    font = jobstore.get_font(req.font_id)
+    if font is None:
+        raise HTTPException(404, "font not found")
+    try:
+        data = storage.get_bytes(font.key)
+    except Exception:  # noqa: BLE001
+        requirement.status = "invalid"
+        requirement.font_id = font.id
+        requirement.reasons = ["missing_in_s3"]
+        doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
+        jobstore.save_document(doc)
+        return _document_view(doc)
+    ok, reasons = validate_stored_font(data, requirement.required_chars)
+    requirement.font_id = font.id
+    requirement.source = "uploaded" if font.source == "upload" else "library"
+    if ok:
+        requirement.status = "satisfied"
+        requirement.reasons = []
+    else:
+        requirement.status = "invalid"
+        requirement.reasons = reasons
+    doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
+    jobstore.save_document(doc)
+    return _document_view(doc)

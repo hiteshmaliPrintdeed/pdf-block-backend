@@ -11,7 +11,7 @@ import logging
 import zipfile
 
 from . import blocks as blocks_mod
-from . import classify, idml, ingest, jobstore, processing, storage
+from . import classify, fontresolve, idml, ingest, jobstore, processing, storage
 from .celery_app import app
 from .contracts import BlockedBlock, PagePreview
 from .config import get_settings
@@ -54,6 +54,13 @@ def process_document(doc_id: str) -> None:
         # Seed protected regions from the classified roles (logos/brands/uncertain), so cleanup never
         # removes or inpaints that artwork. Rebuilt from the current roles; the original is never mutated.
         doc.protected_regions = classify.protected_regions_for(doc.blocks)
+
+        # Resolve each editable-text group's font against embedded fonts + the S3 library; the export is
+        # hard-blocked until every requirement is satisfied.
+        doc.font_requirements = fontresolve.resolve_requirements(
+            doc, pdf_bytes, jobstore.list_fonts(), lambda fa: storage.get_bytes(fa.key)
+        )
+        doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
 
         dpi = get_settings().preview_dpi
         previews: list[PagePreview] = []
@@ -134,6 +141,18 @@ def export_document(export_id: str) -> None:
             for b in doc.blocks
             if b.requires_review or b.content_role == "manual_review"
         ]
+        # Font gate (mirrors the sync pre-gate): re-resolve against the current library, then block the
+        # whole ZIP while any required font is unsatisfied (missing full font / coverage gap).
+        doc.font_requirements = fontresolve.resolve_requirements(
+            doc, pdf_bytes, jobstore.list_fonts(), lambda fa: storage.get_bytes(fa.key)
+        )
+        doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
+        jobstore.save_document(doc)
+        blocking += [
+            BlockedBlock(block_id=r.key, name=r.display_name, reasons=["missing font"] + r.reasons)
+            for r in doc.font_requirements
+            if r.status != "satisfied"
+        ]
         if blocking:
             job.status = "blocked"
             job.blocked = blocking
@@ -144,7 +163,11 @@ def export_document(export_id: str) -> None:
             return
 
         block_pdf = blocks_mod.inject_blocks(substrate, doc.blocks, page_heights)
-        fonts = blocks_mod.extract_embedded_fonts(pdf_bytes)
+        # Ship the resolved FULL font under each satisfied block's /fontname (embedded-full or the S3
+        # library/uploaded font), so OPS resolves a full font for every editable block.
+        fonts = fontresolve.build_font_set(
+            doc, pdf_bytes, jobstore.list_fonts(), lambda fa: storage.get_bytes(fa.key)
+        )
 
         # Store the injected PDF (cheap); the "personalized" comparison preview renders lazily from it.
         doc.block_pdf_key = f"documents/{doc.id}/block.pdf"

@@ -60,3 +60,48 @@ def normalize_font(data: bytes) -> tuple[bytes, FontMeta]:
     font.flavor = None  # strip WOFF/WOFF2 compression
     font.save(out)
     return out.getvalue(), FontMeta(family, style, psname, glyph_count, upm, ext)
+
+
+def font_coverage(ttf_bytes: bytes, chars: str) -> tuple[bool, list[str]]:
+    """Report whether ``ttf_bytes`` has a cmap glyph for every character in ``chars``.
+
+    Returns ``(ok, missing_chars)``. An unreadable font (or one with no usable cmap) counts as
+    covering nothing, so every requested character is reported missing.
+    """
+    want = sorted({c for c in chars})
+    try:
+        font = TTFont(io.BytesIO(ttf_bytes), fontNumber=0)
+        cmap = font.getBestCmap()
+    except Exception:  # noqa: BLE001
+        return (len(want) == 0, want)
+    if not cmap:
+        return (len(want) == 0, want)
+    missing = [c for c in want if ord(c) not in cmap]
+    return (not missing, missing)
+
+
+def validate_stored_font(ttf_bytes: bytes, chars: str | None = None) -> tuple[bool, list[str]]:
+    """Integrity (+ optional coverage) check reused everywhere a stored font is trusted.
+
+    Integrity: fonttools opens the bytes, ``numGlyphs > 0`` and ``unitsPerEm > 0``. When ``chars`` is
+    given, also require cmap coverage of those characters. Returns ``(ok, reasons)`` where ``reasons``
+    is empty on success and otherwise names each failure (``unreadable``, ``no_glyphs``,
+    ``bad_units_per_em``, ``missing_glyphs:<sample>``).
+    """
+    reasons: list[str] = []
+    try:
+        font = TTFont(io.BytesIO(ttf_bytes), fontNumber=0)
+    except Exception:  # noqa: BLE001
+        return (False, ["unreadable"])
+    glyph_count = int(font["maxp"].numGlyphs) if "maxp" in font else 0
+    upm = int(font["head"].unitsPerEm) if "head" in font else 0
+    if glyph_count <= 0:
+        reasons.append("no_glyphs")
+    if upm <= 0:
+        reasons.append("bad_units_per_em")
+    if chars:
+        ok, missing = font_coverage(ttf_bytes, chars)
+        if not ok:
+            sample = "".join(missing[:12])
+            reasons.append(f"missing_glyphs:{sample}")
+    return (len(reasons) == 0, reasons)
