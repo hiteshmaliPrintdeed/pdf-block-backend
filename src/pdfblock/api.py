@@ -17,7 +17,7 @@ from typing import Optional
 
 from . import classify, fontresolve, jobstore, processing, storage
 from .config import get_settings
-from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview
+from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview, Rect
 from .fonts import InvalidFont, normalize_font, validate_stored_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
 from .tasks import export_document, process_document
@@ -134,13 +134,46 @@ class SaveBlocksReq(BaseModel):
     blocks: list[DetectedBlock]
 
 
+_MIN_BLOCK_DIM_PT = 2.0  # smallest allowed block side (pt) — never persist a zero/negative box
+
+
+def _clamp_rect(r: Rect, page_w: float, page_h: float) -> Rect:
+    """Keep a block box valid and on-page: positive min size, non-negative origin, inside the media box.
+
+    The frontend clamps too (``clampRect``); this is the server-side guard so a bad or crafted client
+    can never persist an off-page or zero/negative rect. Uses the same page ``width_pt``/``height_pt``
+    the UI uses for its pt⇄% conversion, so both ends agree on bounds.
+    """
+    w = min(max(r.w, _MIN_BLOCK_DIM_PT), page_w)
+    h = min(max(r.h, _MIN_BLOCK_DIM_PT), page_h)
+    x = min(max(r.x, 0.0), max(page_w - w, 0.0))
+    y = min(max(r.y, 0.0), max(page_h - h, 0.0))
+    return Rect(x=x, y=y, w=w, h=h)
+
+
 @app.put("/documents/{doc_id}/blocks")
 def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
     doc = jobstore.get_document(doc_id)
     if doc is None:
         raise HTTPException(404, "document not found")
+    prior = {b.id: b for b in doc.blocks}
+    for b in req.blocks:
+        # Freeze cleanup geometry: keep origin_rect at the detected position even if the client
+        # dropped it, so moving/resizing rect never shifts where the original placeholder is removed.
+        if b.origin_rect is None and b.id in prior:
+            b.origin_rect = prior[b.id].origin_rect or prior[b.id].rect
+        # Server-side geometry validation (both-ends invariant).
+        if 0 <= b.page < len(doc.pages):
+            pb = doc.pages[b.page]
+            if pb.width_pt and pb.height_pt:
+                b.rect = _clamp_rect(b.rect, pb.width_pt, pb.height_pt)
     doc.blocks = req.blocks
     doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    # A move/resize changes OPS placement (rect) but not the cleaned substrate (cleanup runs at the
+    # frozen origin_rect), so only the personalized variant + injected PDF go stale — drop those so a
+    # later export/Compare re-injects at the new geometry; the cleaned preview stays valid.
+    doc.variant_previews.pop("personalized", None)
+    doc.block_pdf_key = None
     jobstore.save_document(doc)
     return {"saved": len(req.blocks)}
 
