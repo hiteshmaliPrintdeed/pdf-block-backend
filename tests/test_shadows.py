@@ -1,9 +1,11 @@
 """Shadow detection and cleanup (Track B): pairing a baked drop shadow with the text it shadows.
 
-Synthetic one-page PDFs are built in-test with pikepdf content streams. Covers the High path (vector
-copy, translucent copy, ImageMask stencil, soft-mask stencil), the Medium path (nothing erased, copy
-flagged ``possible_shadow``, disabled suggestion on the parent) with the attach/dismiss action and its
-endpoint, and every negative that must stay separate artwork.
+Synthetic one-page PDFs are built in-test with pikepdf content streams (soft rasters by
+``softshadow``). Covers the High path (vector copy, translucent copy, ImageMask stencil, soft raster
+measured by shape: offset, blur, palette colour, straight-down and glow), the Medium path (nothing
+erased, copy flagged ``possible_shadow``, disabled suggestion on the parent) with the attach/dismiss
+action and its endpoint, Illustrator effect values refining but never promoting a pair, ``save_blocks``
+pinning absorbed shadow layers, and every negative that must stay separate artwork.
 
 Run by the user (manual-test mode).
 """
@@ -21,7 +23,9 @@ from pydantic import ValidationError
 
 from pdfblock import analysis, api, processing, shadows
 from pdfblock import blocks as blocks_mod
-from pdfblock.contracts import Document
+from pdfblock.aieffects import AiDropShadow
+from pdfblock.contracts import Document, Rect
+from softshadow import SIZE, soft_shadow_pdf
 
 PAGE_W, PAGE_H = 300.0, 200.0
 
@@ -36,7 +40,7 @@ def _pdf(content: bytes, xobjects: dict | None = None) -> bytes:
     res = Dictionary(Font=Dictionary(F1=regular, F2=bold),
                      ExtGState=Dictionary(GS1=Dictionary(ca=0.5)))
     if xobjects:
-        res[Name.XObject] = Dictionary({Name("/" + k): v(pdf) for k, v in xobjects.items()})
+        res[Name.XObject] = Dictionary({"/" + k: v(pdf) for k, v in xobjects.items()})
     page.obj.Resources = res
     page.obj.Contents = pdf.make_stream(content)
     buf = io.BytesIO()
@@ -156,19 +160,13 @@ def _text_rect():
     return _detect(_pdf(BLACK))[0].rect
 
 
-def _stencil_pdf(dx: float, dy: float, *, soft: bool = False, after: bool = False) -> bytes:
-    """A solo-form stencil the size of the text's box, offset by (dx right, dy down) points."""
+def _stencil_pdf(dx: float, dy: float, *, after: bool = False) -> bytes:
+    """A solo-form (hard) ImageMask stencil the size of the text's box, offset by (dx right, dy down)
+    points."""
     r = _text_rect()
     w, h = 16, 4
 
     def image(pdf):
-        if soft:
-            smask = pdf.make_stream(zlib.compress(bytes([128]) * (w * h)), Type=Name.XObject,
-                                    Subtype=Name.Image, Width=w, Height=h, ColorSpace=Name.DeviceGray,
-                                    BitsPerComponent=8, Filter=Name.FlateDecode)
-            return pdf.make_stream(zlib.compress(bytes(2 * h)), Type=Name.XObject, Subtype=Name.Image,
-                                   Width=w, Height=h, ColorSpace=Name.DeviceGray, BitsPerComponent=1,
-                                   Filter=Name.FlateDecode, SMask=smask)
         return pdf.make_stream(zlib.compress(bytes(2 * h)), Type=Name.XObject, Subtype=Name.Image,
                                Width=w, Height=h, ImageMask=True, BitsPerComponent=1,
                                Filter=Name.FlateDecode)
@@ -199,7 +197,7 @@ def test_imagemask_stencil_shadow_is_absorbed_and_erased():
 
 
 def test_soft_mask_stencil_shadow_takes_its_mask_opacity():
-    data = _stencil_pdf(2, 2, soft=True)
+    data = soft_shadow_pdf(1.0, 1.0, 0.0, opacity=0.5)
     parent, copy = _parent_and_copy(_detect(data))
     assert copy.content_role == "text_shadow"
     assert parent.shadow.enabled
@@ -414,3 +412,162 @@ def test_two_copies_where_neither_is_an_exported_field_are_not_paired():
 def test_a_document_without_copies_is_unchanged():
     blocks = _detect(_pdf(BLACK))
     assert len(blocks) == 1 and blocks[0].shadow is None and blocks[0].shadow_of is None
+
+
+# ── soft raster shadows: measured by shape (Illustrator's rasterized Drop Shadow) ───────────────
+def _soft(data: bytes):
+    blocks = _detect(data)
+    parent, copy = _parent_and_copy(blocks)
+    return blocks, parent, copy
+
+
+def test_soft_shadow_offset_is_measured_within_a_tenth_of_a_point():
+    _, parent, copy = _soft(soft_shadow_pdf(0.75, 1.25, 0.5))
+    s = parent.shadow
+    assert s.enabled and s.confidence >= shadows.HIGH and s.source_detail == "measured"
+    assert (s.offset_x, s.offset_y) == pytest.approx((0.75, 1.25), abs=0.1)
+    assert copy.kind == "image" and copy.content_role == "text_shadow" and copy.shadow_of == parent.id
+
+
+@pytest.mark.parametrize("sigma", [0.5, 1.0, 1.5])
+def test_soft_shadow_blur_is_fitted_within_a_quarter(sigma):
+    _, parent, _copy = _soft(soft_shadow_pdf(1.0, 1.0, sigma))
+    assert parent.shadow.blur == pytest.approx(sigma * shadows._BLUR_PER_SIGMA, rel=0.25)
+
+
+def test_soft_shadow_colour_comes_from_its_indexed_palette():
+    _, parent, _copy = _soft(soft_shadow_pdf(1.0, 1.0, 0.5, cmyk=(0.0, 1.0, 1.0, 0.5)))
+    assert parent.shadow.color.values == pytest.approx([0.5, 0.0, 0.0], abs=0.01)
+
+
+def test_straight_down_soft_shadow_is_high():
+    _, parent, copy = _soft(soft_shadow_pdf(0.0, 1.5, 0.5))
+    s = parent.shadow
+    assert s.enabled and s.confidence >= shadows.HIGH
+    assert (s.offset_x, s.offset_y) == pytest.approx((0.0, 1.5), abs=0.1)
+    assert copy.content_role == "text_shadow"
+
+
+def test_zero_offset_soft_glow_is_high():
+    _, parent, copy = _soft(soft_shadow_pdf(0.0, 0.0, 1.5))
+    s = parent.shadow
+    assert s.enabled and s.confidence >= shadows.HIGH
+    assert (s.offset_x, s.offset_y) == pytest.approx((0.0, 0.0), abs=0.1)
+    assert s.blur >= shadows._GLOW_MIN_BLUR * SIZE
+    assert copy.content_role == "text_shadow"
+
+
+def test_sharp_zero_offset_soft_raster_is_the_texts_own_rendering():
+    blocks = _detect(soft_shadow_pdf(0.0, 0.0, 0.0))
+    assert [b.kind for b in blocks] == ["text"] and blocks[0].shadow is None
+
+
+def test_hard_stencil_offset_on_one_axis_is_still_vetoed():
+    blocks = _detect(_stencil_pdf(0, 2))
+    assert [b.kind for b in blocks] == ["text"] and blocks[0].shadow is None
+
+
+def test_soft_raster_that_is_not_the_texts_shape_is_low():
+    blocks = _detect(soft_shadow_pdf(1.0, 1.0, 0.5, uniform=True))
+    assert [b.kind for b in blocks] == ["text"] and blocks[0].shadow is None
+
+
+# ── Illustrator effect values: refine, never promote ───────────────────────
+def _with_effects(monkeypatch, effects):
+    monkeypatch.setattr(processing.aieffects, "read_drop_shadows", lambda _data: list(effects))
+
+
+def test_a_matching_illustrator_effect_sets_exact_values_without_changing_the_score(monkeypatch):
+    data = soft_shadow_pdf(1.0, 1.0, 0.5)
+    _with_effects(monkeypatch, [])
+    _, measured, _ = _soft(data)
+    effect = AiDropShadow(horz=0.9, vert=1.05, opacity=0.7, blur=0.45, rgb=(0.1, 0.1, 0.1))
+    _with_effects(monkeypatch, [AiDropShadow(horz=9.0, vert=9.0, opacity=0.5, blur=8.0), effect])
+    _, parent, copy = _soft(data)
+    s = parent.shadow
+    assert s.source_detail == "illustrator" and s.enabled
+    assert (s.offset_x, s.offset_y, s.blur, s.opacity) == (0.9, 1.05, 0.45, 0.7)
+    assert s.color.values == pytest.approx([0.1, 0.1, 0.1])
+    assert s.confidence == measured.shadow.confidence
+    assert copy.content_role == "text_shadow"
+
+
+def test_an_illustrator_effect_that_does_not_fit_is_ignored(monkeypatch):
+    _with_effects(monkeypatch, [AiDropShadow(horz=8.0, vert=-8.0, opacity=0.5, blur=0.5)])
+    _, parent, _copy = _soft(soft_shadow_pdf(1.0, 1.0, 0.5))
+    assert parent.shadow.source_detail == "measured"
+    assert (parent.shadow.offset_x, parent.shadow.offset_y) == pytest.approx((1.0, 1.0), abs=0.1)
+
+
+def test_an_illustrator_effect_never_promotes_a_medium_pair(monkeypatch):
+    # a plausible but imperfect soft raster: moderate offset (0.25 × size) and a middling shape match
+    monkeypatch.setattr(shadows, "_measure_soft",
+                        lambda *_args: shadows._Measure(offset=(6.0, 6.0), corr=0.6, blur=0.5))
+    _with_effects(monkeypatch, [AiDropShadow(horz=6.0, vert=6.0, opacity=0.8, blur=0.5)])
+    data = soft_shadow_pdf(6.0, 6.0, 0.5)
+    blocks, parent, copy = _soft(data)
+    s = parent.shadow
+    assert not s.enabled and shadows.MEDIUM <= s.confidence < shadows.HIGH
+    assert s.source_detail == "illustrator" and (s.offset_x, s.offset_y) == (6.0, 6.0)
+    assert copy.content_role == "decoration" and copy.shadow_of == parent.id
+    assert shadows.REVIEW_REASON in copy.review_reasons
+    assert copy.id not in shadows.shadow_cleanup_ids(blocks)
+
+
+# ── a Medium candidate is never erased or hidden ───────────────────────────
+def test_medium_candidate_stays_visible_and_unerased():
+    data = _pdf(MEDIUM_PDF)
+    blocks = _detect(data)
+    parent, copy = _parent_and_copy(blocks)
+    assert copy.content_role != "text_shadow" and copy.shadow_of == parent.id
+    assert shadows.REVIEW_REASON in copy.review_reasons
+    assert copy.id not in shadows.shadow_cleanup_ids(blocks)
+    assert _fills_left(_substrate(data, blocks)) == {(0.6, 0.6, 0.6)}
+
+
+def test_a_flagged_candidate_stored_as_text_shadow_is_still_not_erased():
+    data = _pdf(MEDIUM_PDF)
+    blocks = _detect(data)
+    _parent, copy = _parent_and_copy(blocks)
+    copy.content_role = "text_shadow"  # e.g. written by an older client, still flagged for review
+    assert copy.id not in shadows.shadow_cleanup_ids(blocks)
+    assert _fills_left(_substrate(data, blocks)) == {(0.6, 0.6, 0.6)}
+
+
+# ── save_blocks pins absorbed shadow layers ────────────────────────────────
+def _doc_of(data: bytes, doc_id: str) -> Document:
+    blocks = _detect(data)
+    _, pages = processing.analyze(data)
+    return Document(id=doc_id, filename="s.pdf", kind="pdf", input_key="k", blocks=blocks, pages=pages)
+
+
+def _moved(b, dx: float = 40.0, dy: float = 30.0):
+    r = b.rect
+    out = b.model_copy(deep=True)
+    out.rect = Rect(x=r.x + dx, y=r.y + dy, w=r.w, h=r.h)
+    out.origin_rect = Rect(x=r.x + dx, y=r.y + dy, w=r.w, h=r.h)
+    return out
+
+
+def test_save_blocks_keeps_an_absorbed_shadow_layer_at_its_origin(store):
+    docs, _ = store
+    doc = _doc_of(soft_shadow_pdf(1.0, 1.0, 0.5), "soft1")
+    docs[doc.id] = doc
+    parent, copy = _parent_and_copy(doc.blocks)
+    origin = copy.origin_rect
+    sent = [_moved(b) if b.id in (copy.id, parent.id) else b for b in doc.blocks]
+    api.save_blocks(doc.id, api.SaveBlocksReq(blocks=sent))
+    saved = {b.id: b for b in docs[doc.id].blocks}
+    assert saved[copy.id].rect == origin and saved[copy.id].origin_rect == origin
+    assert saved[parent.id].rect.x == pytest.approx(parent.rect.x + 40.0)  # the field itself moves
+
+
+def test_save_blocks_lets_a_possible_shadow_move(store):
+    docs, _ = store
+    doc = _doc_of(_pdf(MEDIUM_PDF), "med1")
+    docs[doc.id] = doc
+    _parent, copy = _parent_and_copy(doc.blocks)
+    sent = [_moved(b) if b.id == copy.id else b for b in doc.blocks]
+    api.save_blocks(doc.id, api.SaveBlocksReq(blocks=sent))
+    saved = next(b for b in docs[doc.id].blocks if b.id == copy.id)
+    assert saved.rect.x == pytest.approx(copy.rect.x + 40.0)

@@ -20,6 +20,8 @@ dependencies = [
     "Pillow>=11.0",
     "fonttools>=4.55",
     "lxml>=5.3,<7",
+    # Reads Illustrator's zstd-compressed private data (exact drop-shadow settings in .ai files).
+    "zstandard>=0.23",
 ]
 
 [project.optional-dependencies]

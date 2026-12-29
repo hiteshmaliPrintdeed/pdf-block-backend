@@ -119,7 +119,8 @@ def _offset_pt(value, fontsize: float | None) -> float:
 def _shadow_from_dict(shadow, fontsize: float | None) -> TextShadow | None:
     """Read a PDFlib text-block ``/shadow`` Composite back into a :class:`TextShadow` — the inverse of
     ``blocks._shadow_dict``: PDFlib's offset y is +UP, the editor's +down, so y is negated. PDFlib's
-    default offset {5% -5%} applies when ``/offset`` is absent. PDFlib shadows are opaque (opacity 1)."""
+    default offset {5% -5%} applies when ``/offset`` is absent. PDFlib shadows are opaque (opacity 1)
+    and sharp (blur 0)."""
     if shadow is None or not isinstance(shadow, pikepdf.Dictionary):
         return None
     try:
@@ -130,7 +131,7 @@ def _shadow_from_dict(shadow, fontsize: float | None) -> TextShadow | None:
             dx, dy = _offset_pt("5%", fontsize), _offset_pt("-5%", fontsize)
         return TextShadow(enabled=True, color=_shadow_color(shadow.get(Name.fillcolor)),
                           offset_x=round(dx, 3), offset_y=round(-dy, 3) + 0.0, opacity=1.0,
-                          source="detected", confidence=1.0)
+                          source="detected", confidence=1.0, blur=0.0, source_detail="ops")
     except Exception:
         log.exception("failed to parse /shadow %r", shadow)
         return None

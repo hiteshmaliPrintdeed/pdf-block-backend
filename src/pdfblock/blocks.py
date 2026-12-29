@@ -430,6 +430,9 @@ def _block_dict(b: DetectedBlock, page_h: float, block_id: int,
             d[Name.strokecolor] = Array([Name.DeviceRGB, Array(rgb)])
         if b.shadow is not None and b.shadow.enabled:
             d[Name("/shadow")] = _shadow_dict(b.shadow, shadow_color)
+            if b.shadow.blur > 0:
+                log.info("shadow blur %.2f pt on %s not exported: a PDFlib Block shadow is sharp",
+                         b.shadow.blur, b.name)
     return d
 
 

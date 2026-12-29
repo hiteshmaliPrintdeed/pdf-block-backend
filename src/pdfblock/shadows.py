@@ -28,11 +28,12 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Optional
 
-from . import analysis
+from . import aieffects, analysis
 from .classify import STENCIL_CANDIDATE, _overlap_fraction, _rect_tuple
 from .contracts import Color, DetectedBlock, Document, Rect, TextShadow
 
@@ -68,6 +69,26 @@ _SATURATED = 0.25
 _HUE_FAMILY_DEG = 40.0
 _HIGHLIGHT_LUM = 0.85   # a near-white copy brighter than its text is a highlight/echo, not a shadow
 _SOFT_DEFAULT_ALPHA = 0.5  # a soft-masked stencil whose mask could not be decoded
+
+# ── soft raster shadows, measured by shape (see _measure_soft) ──
+# a measured soft raster weighs its shape match most: it is the one signal a design element can't fake
+_SOFT_WEIGHTS = {"offset": 0.15, "order": 0.15, "color": 0.15, "shape": 0.30, "consistency": 0.10,
+                 "role": 0.15}
+_CORR_HIGH = 0.85       # shape correlation ≥ this lifts the single-axis / zero-offset vetoes (soft only)
+_CORR_LOW = 0.50        # shape correlation < this: the raster is not the text's shape (veto)
+_GLOW_MIN_BLUR = 0.04   # a zero-offset soft raster is a glow only when its blur is ≥ this × font size
+_GLYPH_PAD = 0.25       # the parent's glyph boxes, padded by this × font size, bound its text-only render
+_GLYPH_PAD_MIN_PT = 0.3
+_MIN_INK = 1.0          # summed coverage (pixels) below this: nothing to measure
+_SIGMAS_PX = (0.0, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0)
+_BLUR_PER_SIGMA = 1.0   # blur (pt) = this × the fitted Gaussian σ (Illustrator's drop-shadow blur ≈ σ)
+_TEXT_ONLY_OPS = frozenset({"q", "Q", "cm", "BT", "ET", "Tc", "Tw", "Tz", "TL", "Tf", "Tr", "Ts", "Td",
+                            "TD", "Tm", "T*", "Tj", "TJ", "'", '"', "d0", "d1"})
+# Illustrator's own effect values replace the measured ones when they agree within these
+_AI_OFFSET_TOL = 0.12   # × font size, per axis (at least _AI_OFFSET_TOL_MIN_PT)
+_AI_OFFSET_TOL_MIN_PT = 0.5
+_AI_BLUR_TOL = 1.0      # |blur − effect blur| ≤ this × max(effect blur, measured blur, _AI_BLUR_TOL_MIN_PT)
+_AI_BLUR_TOL_MIN_PT = 0.5
 
 # ── export background sampling ──
 _MIN_SAMPLE_PX = 20
@@ -147,6 +168,15 @@ class _Layer:
 
 
 @dataclass
+class _Measure:
+    """A soft raster shadow measured against its text's glyphs (top-left frame, +y down)."""
+
+    offset: tuple   # (dx, dy) pt: the shadow's coverage centroid minus the glyphs'
+    corr: float     # normalised cross-correlation of the shadow with the blurred, offset glyphs
+    blur: float     # pt (``_BLUR_PER_SIGMA`` × the best-fitting Gaussian σ)
+
+
+@dataclass
 class _Pair:
     kind: str                       # "vector" | "stencil" | "embedded"
     parent: DetectedBlock
@@ -156,9 +186,13 @@ class _Pair:
     signals: dict = field(default_factory=dict)
     vetoes: list = field(default_factory=list)
     score: float = 0.0
+    measure: Optional[_Measure] = None   # a soft raster measured by shape
+    effect: Optional[aieffects.AiDropShadow] = None  # the Illustrator effect its values came from
 
     @property
     def offset(self) -> tuple:
+        if self.measure is not None:
+            return self.measure.offset
         (px, py), (cx, cy) = self.p.center, self.c.center
         return (cx - px, cy - py)
 
@@ -276,10 +310,17 @@ def _sig_offset(pair: _Pair) -> float:
         pair.vetoes.append("offset_large")
         return -1.0
     still_x, still_y = abs(dx) <= tiny, abs(dy) <= tiny
+    # a soft raster that is unmistakably the text's blurred shape may fall straight down or sit centred
+    # as a glow; a hard (vector/stencil) copy keeps these vetoes, which separate design echoes
+    lifted = pair.measure is not None and pair.measure.corr >= _CORR_HIGH
     if still_x and still_y:
+        if lifted and pair.measure.blur >= _GLOW_MIN_BLUR * size:
+            return 1.0
         pair.vetoes.append("no_offset")  # an exact overlay is the text's own rendering, not a shadow
         return -1.0
     if still_x != still_y:
+        if lifted:
+            return 1.0 if ratio <= _SHADOW_OFFSET else -0.4
         pair.vetoes.append("single_axis")
         return -1.0
     if ratio <= _SHADOW_OFFSET and (dx > 0) == (dy > 0):
@@ -330,7 +371,13 @@ def _sig_shape(pair: _Pair) -> float:
     cw, ch = c.rect[2] - c.rect[0], c.rect[3] - c.rect[1]
     if pair.kind == "stencil":
         if c.soft:
-            return 0.0  # a blurred shadow's image carries padding; its extent says nothing
+            if pair.measure is None:
+                return 0.0  # a blurred shadow's image carries padding; its extent says nothing
+            corr = pair.measure.corr
+            if corr < _CORR_LOW:
+                pair.vetoes.append("shape_mismatch")
+                return -1.0
+            return min(1.0, (corr - _CORR_LOW) / (_CORR_HIGH - _CORR_LOW))
         ext = max(_rel(pw, cw), _rel(ph, ch))
         if ext > _EXTENT_DIFF:
             pair.vetoes.append("extent_differs")
@@ -387,17 +434,287 @@ def _score(pairs: list[_Pair], blocks: list[DetectedBlock]) -> None:
         }
     for pair in pairs:
         pair.signals["consistency"] = _sig_consistency(pair, pairs)
-        total = sum(_WEIGHTS[k] * v for k, v in pair.signals.items())
+        weights = _SOFT_WEIGHTS if pair.measure is not None else _WEIGHTS
+        total = sum(weights[k] * v for k, v in pair.signals.items())
         score = max(0.0, min(1.0, 0.5 + 0.5 * total))
         if pair.vetoes:
             score = min(score, _VETO_CAP)
         pair.score = round(score, 3)
         dx, dy = pair.offset
+        m = pair.measure
         log.info(
-            "shadow pair %s: parent=%s copy=%s offset=(%.2f, %.2f)pt signals=%s vetoes=%s score=%.3f",
+            "shadow pair %s: parent=%s copy=%s offset=(%.2f, %.2f)pt%s signals=%s vetoes=%s score=%.3f",
             pair.kind, pair.parent.name, pair.copy.name if pair.copy else "<artwork>", dx, dy,
+            f" corr={m.corr:.3f} blur={m.blur:.2f}pt" if m is not None else "",
             {k: round(v, 2) for k, v in pair.signals.items()}, pair.vetoes, pair.score,
         )
+
+
+# ── soft raster measurement ────────────────────────────────────────────────
+def _text_only_pdf(pdf_bytes: bytes, page_index: int, keep: frozenset) -> bytes:
+    """A one-page copy of page ``page_index`` that paints, in black, only the text show-ops in ``keep``
+    — ``(container path, op index)`` as :mod:`analysis` numbers them. Every other show-op is drawn
+    invisible (render mode 3, so later glyphs keep their positions); colour, paths, clips, images,
+    shadings and forms holding nothing kept are dropped. Each kept form invocation gets its own copy,
+    so a form shared with other artwork is never changed for it."""
+    import pikepdf
+
+    prefixes = {path[:k] for path, _op in keep for k in range(1, len(path) + 1)}
+    with pikepdf.open(io.BytesIO(pdf_bytes)) as pdf:
+        for i in reversed(range(len(pdf.pages))):
+            if i != page_index:
+                del pdf.pages[i]
+        page = pdf.pages[0]
+        for key in ("/PieceInfo", "/Annots"):
+            if key in page.obj:
+                del page.obj[key]
+
+        def op(operands, name):
+            return pikepdf.ContentStreamInstruction(operands, pikepdf.Operator(name))
+
+        def rewrite(owner, resources, path, mode: int) -> tuple:
+            xobjects = resources.get("/XObject") if resources is not None else None
+            forms = pikepdf.Dictionary()
+            kept = [op([0], "g"), op([0], "G")]
+            saved: list[int] = []   # text render mode is graphics state: q/Q save and restore it
+            for idx, item in enumerate(pikepdf.parse_content_stream(owner)):
+                if isinstance(item, pikepdf.ContentStreamInlineImage):
+                    continue
+                name = str(item.operator)
+                if name == "Do":
+                    xobj = xobjects.get(item.operands[0]) if xobjects is not None else None
+                    if xobj is None or xobj.get("/Subtype") != "/Form":
+                        continue
+                    child = path + (("form", tuple(xobj.objgen), idx),)
+                    if child not in prefixes:
+                        continue
+                    content, res = rewrite(xobj, xobj.get("/Resources") or resources, child, mode)
+                    key = pikepdf.Name(f"/TxOnly{len(forms)}")
+                    forms[key] = pdf.make_stream(
+                        content, Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form,
+                        BBox=xobj.get("/BBox"), Matrix=xobj.get("/Matrix", [1, 0, 0, 1, 0, 0]),
+                        Resources=res)
+                    kept.append(op([key], "Do"))
+                elif name in ("Tj", "TJ", "'", '"') and (path, idx) not in keep:
+                    kept += [op([3], "Tr"), item, op([mode], "Tr")]
+                elif name in _TEXT_ONLY_OPS:
+                    if name == "Tr":
+                        mode = int(item.operands[0])
+                    elif name == "q":
+                        saved.append(mode)
+                    elif name == "Q" and saved:
+                        mode = saved.pop()
+                    kept.append(item)
+            res = pikepdf.Dictionary({k: v for k, v in resources.items() if k != "/XObject"}
+                                     if resources is not None else {})
+            res[pikepdf.Name.XObject] = forms
+            return pikepdf.unparse_content_stream(kept), res
+
+        content, res = rewrite(page.obj, page.resources, (("page", page_index),), 0)
+        page.obj.Contents = pdf.make_stream(content)
+        page.obj.Resources = res
+        buf = io.BytesIO()
+        pdf.save(buf)
+        return buf.getvalue()
+
+
+class _TextOnlyPages:
+    """Text-only renders of chosen glyphs of a document's pages (see :func:`_text_only_pdf`)."""
+
+    def __init__(self, pdf_bytes: bytes):
+        self.pdf_bytes = pdf_bytes
+        self.docs: dict = {}
+
+    def _page(self, index: int, glyphs: list):
+        key = (index, frozenset((g.path, g.op_index) for g in glyphs))
+        if key not in self.docs:
+            import pypdfium2 as pdfium
+
+            try:
+                doc = pdfium.PdfDocument(_text_only_pdf(self.pdf_bytes, index, key[1]))
+                page = doc[0]
+                self.docs[key] = (doc, page) if not page.get_rotation() else (doc, None)
+            except Exception:
+                log.exception("text-only render of page %d failed; soft shadows not measured", index)
+                self.docs[key] = (None, None)
+        return self.docs[key][1]
+
+    def ink(self, index: int, glyphs: list, rect: tuple, width: int, height: int):
+        """Coverage (float32 0..1, rows top→bottom) of ``glyphs`` alone on page ``index`` over the device
+        ``rect`` (llx, lly, urx, ury), sampled exactly onto a ``width`` × ``height`` pixel grid; None
+        if the page can't be rendered."""
+        import ctypes
+
+        import numpy as np
+        import pypdfium2.raw as pdfium_c
+
+        page = self._page(index, glyphs)
+        if page is None or width <= 0 or height <= 0:
+            return None
+        cl, _cb, _cr, ct = page.get_cropbox()
+        pw, ph = page.get_size()
+        sx, sy = width / (rect[2] - rect[0]), height / (rect[3] - rect[1])
+        # pdfium first maps the page onto int(width) × int(height) top-left pixels; undo that rounding
+        # and place rect's top-left corner at pixel 0
+        kx, ky = pw / max(int(pw), 1), ph / max(int(ph), 1)
+        bitmap = pdfium_c.FPDFBitmap_Create(width, height, 0)
+        try:
+            pdfium_c.FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xFFFFFFFF)
+            matrix = pdfium_c.FS_MATRIX(sx * kx, 0.0, 0.0, sy * ky, -(rect[0] - cl) * sx,
+                                        -(ct - rect[3]) * sy)
+            clip = pdfium_c.FS_RECTF(0.0, 0.0, float(width), float(height))
+            pdfium_c.FPDF_RenderPageBitmapWithMatrix(bitmap, page.raw, ctypes.byref(matrix),
+                                                     ctypes.byref(clip), 0)
+            stride = pdfium_c.FPDFBitmap_GetStride(bitmap)
+            buf = ctypes.cast(pdfium_c.FPDFBitmap_GetBuffer(bitmap), ctypes.POINTER(ctypes.c_ubyte))
+            px = np.ctypeslib.as_array(buf, shape=(height * stride,)).reshape(height, stride)
+            bgr = px[:, : width * 4].reshape(height, width, 4)[:, :, :3].astype(np.float32)
+            return 1.0 - bgr.mean(axis=2) / 255.0
+        finally:
+            pdfium_c.FPDFBitmap_Destroy(bitmap)
+
+    def close(self) -> None:
+        for doc, _page in self.docs.values():
+            if doc is not None:
+                doc.close()
+        self.docs.clear()
+
+
+def _gauss(img, sigma: float):
+    """Separable Gaussian blur (zero outside the image)."""
+    import numpy as np
+
+    if sigma <= 0:
+        return img
+    r = max(1, int(math.ceil(3 * sigma)))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    h, w = img.shape
+    pad = np.pad(img, r)
+    tmp = sum(k[i] * pad[:, i:i + w] for i in range(2 * r + 1))
+    return sum(k[i] * tmp[i:i + h, :] for i in range(2 * r + 1))
+
+
+def _ncc(a, b) -> float:
+    """Normalised cross-correlation of two same-shape arrays (0 when either is flat)."""
+    a = a - a.mean()
+    b = b - b.mean()
+    den = math.sqrt(float((a * a).sum()) * float((b * b).sum()))
+    return float((a * b).sum()) / den if den > 1e-12 else 0.0
+
+
+def _box_mask(box: tuple, rect: tuple, width: int, height: int):
+    """1 where a pixel of the ``width`` × ``height`` grid over device ``rect`` lies inside device
+    ``box``, else 0."""
+    import numpy as np
+
+    sx, sy = width / (rect[2] - rect[0]), height / (rect[3] - rect[1])
+    xs = rect[0] + (np.arange(width) + 0.5) / sx
+    ys = rect[3] - (np.arange(height) + 0.5) / sy
+    mask = np.zeros((height, width), dtype=np.float32)
+    mask[np.ix_((ys >= box[1]) & (ys <= box[3]), (xs >= box[0]) & (xs <= box[2]))] = 1.0
+    return mask
+
+
+def _centroid(arr, rect: tuple) -> Optional[tuple]:
+    """Coverage-weighted centroid (device x, y) of ``arr`` laid over device ``rect``."""
+    import numpy as np
+
+    total = float(arr.sum())
+    if total < _MIN_INK:
+        return None
+    h, w = arr.shape
+    col = float((arr.sum(axis=0) * (np.arange(w) + 0.5)).sum()) / total
+    row = float((arr.sum(axis=1) * (np.arange(h) + 0.5)).sum()) / total
+    return (rect[0] + col * (rect[2] - rect[0]) / w, rect[3] - row * (rect[3] - rect[1]) / h)
+
+
+def _oriented_smask(ip: analysis.ImagePaint):
+    """The /SMask samples as laid on the page (rows top→bottom, columns left→right), or None for an
+    undecoded mask or a rotated/skewed placement."""
+    import numpy as np
+
+    if ip.smask is None:
+        return None
+    a, b, c, d = ip.ctm[:4]
+    if abs(b) > 1e-6 or abs(c) > 1e-6 or abs(a) < 1e-9 or abs(d) < 1e-9:
+        return None
+    m = ip.smask
+    if a < 0:
+        m = m[:, ::-1]
+    if d < 0:
+        m = m[::-1, :]
+    return np.ascontiguousarray(m, dtype=np.float32)
+
+
+def _measure_soft(ip: analysis.ImagePaint, glyphs: list, parent_dev: tuple, size: float,
+                  pages: Optional[_TextOnlyPages]) -> Optional[_Measure]:
+    """Measure a soft raster shadow against the glyphs of the text it lies under, by shape.
+
+    Only the parent's own show-ops are rendered (text-only, black), at the shadow's own pixel size,
+    bounded by the parent's box (``parent_dev`` ∪ its glyph boxes, padded). Offset: the shadow's
+    alpha-weighted centroid minus the glyphs' — blur spreads coverage symmetrically, so the centroid
+    is unaffected by it. Then the glyphs, shifted by that offset onto the shadow's grid, are blurred at
+    candidate σ and compared with the shadow by normalised cross-correlation: the best σ is the blur,
+    its correlation the shape match. None when anything is missing (no render, undecoded mask,
+    rotated placement, no ink)."""
+    alpha = _oriented_smask(ip)
+    if alpha is None or pages is None or not glyphs:
+        return None
+    h, w = alpha.shape
+    rect = ip.device_rect
+    pt_x, pt_y = (rect[2] - rect[0]) / w, (rect[3] - rect[1]) / h
+    pad = max(_GLYPH_PAD_MIN_PT, _GLYPH_PAD * size)
+    gx0, gy0, gx1, gy1 = _union(_group_bbox(glyphs), parent_dev, pad)
+    gw = max(1, int(math.ceil((gx1 - gx0) / pt_x)))
+    gh = max(1, int(math.ceil((gy1 - gy0) / pt_y)))
+    box = (gx0, gy1 - gh * pt_y, gx0 + gw * pt_x, gy1)
+    ink = pages.ink(ip.page, glyphs, box, gw, gh)
+    if ink is None:
+        return None
+    c_glyph = _centroid(ink, box)
+    c_shadow = _centroid(alpha, rect)
+    if c_glyph is None or c_shadow is None:
+        return None
+    ddx, ddy = c_shadow[0] - c_glyph[0], c_shadow[1] - c_glyph[1]
+    # the glyphs moved by the offset, on the shadow's own grid
+    src = (rect[0] - ddx, rect[1] - ddy, rect[2] - ddx, rect[3] - ddy)
+    shifted = pages.ink(ip.page, glyphs, src, w, h)
+    if shifted is None:
+        return None
+    shifted = shifted * _box_mask(box, src, w, h)
+    scores = [(_ncc(alpha, _gauss(shifted, s)), s) for s in _SIGMAS_PX]
+    best = max(range(len(scores)), key=lambda i: scores[i][0])
+    corr, sigma = scores[best]
+    if 0 < best < len(scores) - 1:
+        # parabolic refinement of σ between the neighbouring candidates
+        (c0, s0), (c2, s2) = scores[best - 1], scores[best + 1]
+        den = c0 - 2 * corr + c2
+        if den < 0:
+            t = max(-0.5, min(0.5, 0.5 * (c0 - c2) / den))
+            sigma += t * ((s2 - sigma) if t > 0 else (sigma - s0))
+    blur = _BLUR_PER_SIGMA * sigma * (pt_x + pt_y) / 2.0
+    return _Measure(offset=(round(ddx, 3), round(-ddy, 3)), corr=round(corr, 3), blur=round(blur, 3))
+
+
+def _match_effect(pair: _Pair, effects: list) -> Optional[aieffects.AiDropShadow]:
+    """The Illustrator drop-shadow effect that best explains a measured soft raster, if one agrees with
+    the measured offset and blur within tolerance."""
+    m = pair.measure
+    if m is None or not effects:
+        return None
+    size = max(pair.p.size or pair.c.size, 1.0)
+    tol = max(_AI_OFFSET_TOL_MIN_PT, _AI_OFFSET_TOL * size)
+    best = None
+    for e in effects:
+        ex, ey = abs(e.horz - m.offset[0]), abs(e.vert - m.offset[1])
+        eb = abs(e.blur - m.blur)
+        if ex > tol or ey > tol or eb > _AI_BLUR_TOL * max(e.blur, m.blur, _AI_BLUR_TOL_MIN_PT):
+            continue
+        cost = ex + ey + eb
+        if best is None or cost < best[0]:
+            best = (cost, e)
+    return best[1] if best is not None else None
 
 
 # ── candidate generation ───────────────────────────────────────────────────
@@ -444,8 +761,11 @@ def _stencil_paint(structure, b: DetectedBlock, page_h: float) -> Optional[analy
     return None
 
 
-def _stencil_pairs(blocks, structure, page_heights) -> list[_Pair]:
-    """Each pass-1 stencil candidate against the text block it lies over."""
+def _stencil_pairs(blocks, structure, page_heights,
+                   pages: Optional[_TextOnlyPages] = None) -> list[_Pair]:
+    """Each pass-1 stencil candidate against the text block it lies over. A soft (blurred) one is
+    measured by shape when ``pages`` can render the text (see :func:`_measure_soft`); its colour is
+    its own pixels'."""
     pairs = []
     texts = [b for b in blocks if b.kind == "text"]
     for img in blocks:
@@ -464,12 +784,22 @@ def _stencil_pairs(blocks, structure, page_heights) -> list[_Pair]:
         p_layer = _layer_from_glyphs(rp, _size_of(parent), parent.font, p_glyphs, _block_rgb(parent))
         soft = bool(ip is not None and ip.has_smask)
         alpha = ip.fill_alpha if ip is not None else 1.0
+        measure = None
         if soft:
             alpha *= ip.smask_alpha if ip.smask_alpha is not None else _SOFT_DEFAULT_ALPHA
-        c_layer = _Layer(rect=ri, size=_size_of(parent), font=None,
-                         rgb=ip.fill_rgb if ip is not None else None, alpha=alpha,
+            try:
+                measure = _measure_soft(ip, p_glyphs, analysis.block_rect_dev(parent, ph),
+                                        _size_of(parent), pages)
+            except Exception:
+                log.exception("soft shadow of %s not measured; scored from its bounding box",
+                              parent.name)
+        rgb = None
+        if ip is not None:
+            rgb = ip.pixel_rgb if (soft and ip.pixel_rgb is not None) else ip.fill_rgb
+        c_layer = _Layer(rect=ri, size=_size_of(parent), font=None, rgb=rgb, alpha=alpha,
                          order=ip.paint_order if ip is not None else None, soft=soft)
-        pairs.append(_Pair(kind="stencil", parent=parent, copy=img, p=p_layer, c=c_layer))
+        pairs.append(_Pair(kind="stencil", parent=parent, copy=img, p=p_layer, c=c_layer,
+                           measure=measure))
     return pairs
 
 
@@ -514,14 +844,25 @@ def _embedded_pairs(blocks, structure, page_heights) -> list[_Pair]:
 
 # ── applying a decision ─────────────────────────────────────────────────────
 def _detected_shadow(pair: _Pair, enabled: bool) -> TextShadow:
-    dx, dy = pair.offset
-    rgb = pair.c.rgb if pair.c.rgb is not None else (0.0, 0.0, 0.0)
+    """The parent's shadow from a pair: Illustrator's exact effect values when one matched (its colour
+    too, unless the effect darkens the object's own colour), else the measured ones."""
+    e = pair.effect
+    if e is not None:
+        dx, dy, opacity, blur = e.horz, e.vert, e.opacity, e.blur
+        rgb = e.rgb if e.rgb is not None else pair.c.rgb
+    else:
+        dx, dy = pair.offset
+        opacity, blur = pair.c.alpha, pair.measure.blur if pair.measure is not None else 0.0
+        rgb = pair.c.rgb
+    rgb = rgb if rgb is not None else (0.0, 0.0, 0.0)
     return TextShadow(
         enabled=enabled,
         color=Color(space="rgb", values=[round(v, 4) for v in rgb]),
         offset_x=round(dx, 2), offset_y=round(dy, 2),
-        opacity=round(max(0.0, min(1.0, pair.c.alpha)), 3),
+        opacity=round(max(0.0, min(1.0, opacity)), 3),
         source="detected", confidence=pair.score,
+        blur=round(max(0.0, blur), 2),
+        source_detail="illustrator" if e is not None else "measured",
     )
 
 
@@ -593,7 +934,8 @@ def drop_unresolved_stencils(blocks: list[DetectedBlock]) -> None:
 
 
 def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
-                   page_heights: list[float]) -> set[str]:
+                   page_heights: list[float], pdf_bytes: Optional[bytes] = None,
+                   ai_effects: Optional[list] = None) -> set[str]:
     """Pair text blocks with their baked drop shadows (scored) and apply each decision in place.
 
     High (≥ HIGH): the copy becomes ``text_shadow`` (``shadow_of`` = parent, not editable/exported) and
@@ -604,10 +946,20 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
     the parent holds the suggestion with ``enabled=False``. Embedded-OPS pages report Medium pairs in
     the log only (there is no copy block to flag). Low: untouched — except a pass-1 stencil candidate,
     which is dropped as the classifier always did. Mutates ``blocks`` in place; returns the ids of the
-    absorbed shadow blocks."""
-    pairs = (_vector_pairs(blocks, structure, page_heights)
-             + _stencil_pairs(blocks, structure, page_heights)
-             + _embedded_pairs(blocks, structure, page_heights))
+    absorbed shadow blocks.
+
+    ``pdf_bytes`` (the document) lets a soft raster shadow be measured by shape against its text's
+    glyphs; ``ai_effects`` (:func:`aieffects.read_drop_shadows`) then replace a measured pair's values
+    with Illustrator's exact ones when they agree. The effects only refine values: the band comes from
+    the geometric score alone, so they never turn a suggestion into an absorbed shadow."""
+    pages = _TextOnlyPages(pdf_bytes) if pdf_bytes is not None else None
+    try:
+        pairs = (_vector_pairs(blocks, structure, page_heights)
+                 + _stencil_pairs(blocks, structure, page_heights, pages)
+                 + _embedded_pairs(blocks, structure, page_heights))
+    finally:
+        if pages is not None:
+            pages.close()
     _score(pairs, blocks)
     absorbed: set[str] = set()
     used: set[str] = set()
@@ -618,6 +970,11 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
         if pair.kind == "embedded" and pair.score < HIGH:
             continue
         used |= ids
+        pair.effect = _match_effect(pair, ai_effects or [])
+        if pair.effect is not None:
+            log.info("shadow of %s: Illustrator effect (%.2f, %.2f) blur %.2f opacity %.2f",
+                     pair.parent.name, pair.effect.horz, pair.effect.vert, pair.effect.blur,
+                     pair.effect.opacity)
         if pair.score >= HIGH:
             absorbed.add(_absorb(pair, blocks).id)
         else:
@@ -628,10 +985,12 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
 
 # ── review actions + cleanup bookkeeping ───────────────────────────────────
 def shadow_cleanup_ids(blocks: list[DetectedBlock]) -> set[str]:
-    """Absorbed shadow blocks cleanup must erase: ``text_shadow`` blocks whose parent is exported."""
+    """Absorbed shadow blocks cleanup must erase: ``text_shadow`` blocks whose parent is exported. A
+    copy still flagged as a possible shadow is artwork until staff decide, so it is never erased."""
     exported = {b.id for b in blocks if b.exported}
     return {b.id for b in blocks
-            if b.content_role == "text_shadow" and b.shadow_of is not None and b.shadow_of in exported}
+            if b.content_role == "text_shadow" and b.shadow_of is not None and b.shadow_of in exported
+            and REVIEW_REASON not in b.review_reasons}
 
 
 def _cleanup_state(blocks: list[DetectedBlock]) -> frozenset:

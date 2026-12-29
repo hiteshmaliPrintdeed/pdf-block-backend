@@ -75,6 +75,11 @@ class TextShadow(BaseModel):
     opacity: float = Field(0.5, ge=0.0, le=1.0)
     source: Literal["detected", "manual"] = "manual"
     confidence: float = 1.0  # detection score; < 0.8 ⇒ a disabled suggestion awaiting review
+    # Softness in pt. Shown in the editor only: a PDFlib Block shadow can't blur, so OPS prints it sharp.
+    blur: float = Field(0.0, ge=0.0)
+    # Where a detected shadow's values came from: Illustrator's own effect settings, measured from
+    # the baked shadow artwork, or read back from an existing OPS block.
+    source_detail: Optional[Literal["illustrator", "measured", "ops"]] = None
 
 
 class ProtectedRegion(BaseModel):

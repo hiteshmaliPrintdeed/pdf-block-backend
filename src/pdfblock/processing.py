@@ -27,7 +27,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from pypdf import PdfReader
 
-from . import analysis, classify, ocr, opsblocks, shadows
+from . import aieffects, analysis, classify, ocr, opsblocks, shadows
 from .contracts import Color, DetectedBlock, PageBox, Rect
 
 log = logging.getLogger(__name__)
@@ -659,8 +659,14 @@ def detect_blocks(
         except Exception:
             log.exception("content-role classification failed; keeping raw detection")
         if structure is not None:
+            # Illustrator's exact drop-shadow settings refine the measured soft raster shadows; read
+            # only when the artwork has one (the reader finds nothing in a non-Illustrator file)
+            ai_effects = (aieffects.read_drop_shadows(pdf_bytes)
+                          if any(ip.is_stencil and ip.has_smask for ip in structure.image_paints)
+                          else [])
             try:
-                shadows.attach_shadows(blocks, structure, page_heights)
+                shadows.attach_shadows(blocks, structure, page_heights, pdf_bytes=pdf_bytes,
+                                       ai_effects=ai_effects)
             except Exception:
                 log.exception("shadow pairing failed; blocks kept as classified")
                 shadows.drop_unresolved_stencils(blocks)

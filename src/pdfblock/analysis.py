@@ -138,6 +138,10 @@ class ImagePaint:
     fill_alpha: float = 1.0           # non-stroking alpha (/ExtGState /ca) at the Do
     paint_order: int = 0              # page-wide paint sequence shared with GlyphRun.paint_order
     smask_alpha: Optional[float] = None  # stencil with a soft mask: its core opacity (0..1), if decoded
+    # — a soft-masked stencil's own pixels, decoded when cheap (shadow shape measurement) —
+    # /SMask samples as float32 0..1, rows top→bottom in image space (H × W); None when not decoded
+    smask: Optional[object] = field(default=None, compare=False, repr=False)
+    pixel_rgb: Optional[tuple] = None  # SMask-weighted mean colour of the image's own samples (0..1)
 
     @property
     def is_stencil(self) -> bool:
@@ -403,25 +407,104 @@ def _ext_gstate_alpha(resources, page_resources, name: str) -> Optional[float]:
 _SMASK_MAX_PIXELS = 4_000_000  # decode a stencil's soft mask for its opacity only when this cheap
 
 
-def _smask_core_alpha(xobj) -> Optional[float]:
-    """Core opacity of a soft-masked stencil: the 95th percentile of its /SMask samples (a blurred drop
-    shadow fades out at its edges, so the mean would understate the opacity of its body)."""
+def _soft_stencil(xobj) -> tuple:
+    """(core opacity, /SMask samples, mean colour) of a soft-masked stencil, each None if not decoded.
+
+    The core opacity is the 95th percentile of the /SMask samples (a blurred drop shadow fades out at
+    its edges, so the mean would understate the opacity of its body). The samples (float32 0..1, rows
+    top→bottom) let :mod:`shadows` measure the shadow's shape; the colour is the image's own samples
+    weighted by that mask."""
     try:
         smask = xobj.get("/SMask")
         if smask is None:
-            return None
+            return None, None, None
         w, h = int(smask.get("/Width", 0)), int(smask.get("/Height", 0))
         if w <= 0 or h <= 0 or w * h > _SMASK_MAX_PIXELS:
-            return None
+            return None, None, None
         import numpy as np
 
         arr = np.asarray(pikepdf.PdfImage(smask).as_pil_image().convert("L"), dtype=np.float32)
         ink = arr[arr > 0]
         if ink.size == 0:
-            return None
-        return round(float(np.percentile(ink, 95)) / 255.0, 3)
+            return None, None, None
+        alpha = arr / 255.0
+        return round(float(np.percentile(ink, 95)) / 255.0, 3), alpha, _weighted_rgb(xobj, alpha)
     except Exception:
-        log.debug("soft mask opacity not decoded", exc_info=True)
+        log.debug("soft mask not decoded", exc_info=True)
+        return None, None, None
+
+
+def _components(space) -> tuple:
+    """(component count, family) of an image colour space object; (0, "") when unsupported."""
+    if isinstance(space, pikepdf.Array) and len(space) >= 1:
+        head = str(space[0]).lstrip("/")
+        if head == "ICCBased":
+            n = int(space[1].get("/N", 0))
+            return n, {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}.get(n, "")
+        if head in ("Separation", "DeviceN"):
+            return (1 if head == "Separation" else len(space[1])), head
+        if head in ("CalGray", "CalRGB"):
+            return (1, "DeviceGray") if head == "CalGray" else (3, "DeviceRGB")
+        return 0, ""
+    family = _colorspace_family(None, None, str(space))[0]
+    return {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}.get(family, 0), family
+
+
+def _samples(raw: bytes, bpc: int, per_row: int, rows: int):
+    """Unpacked integer samples (rows × per_row) of a ``bpc``-bit image, rows padded to a byte."""
+    import numpy as np
+
+    if bpc == 8:
+        buf = np.frombuffer(raw, dtype=np.uint8)[: per_row * rows]
+        return buf.reshape(rows, per_row).astype(np.int32)
+    if bpc not in (1, 2, 4):
+        raise ValueError(f"unsupported bits per component {bpc}")
+    stride = (per_row * bpc + 7) // 8
+    bits = np.unpackbits(np.frombuffer(raw, dtype=np.uint8)[: stride * rows].reshape(rows, stride),
+                         axis=1)[:, : per_row * bpc]
+    weights = (1 << np.arange(bpc - 1, -1, -1)).astype(np.int32)
+    return (bits.reshape(rows, per_row, bpc).astype(np.int32) * weights).sum(axis=2)
+
+
+def _weighted_rgb(xobj, alpha) -> Optional[tuple]:
+    """Mean colour (RGB 0..1) of an image's own samples weighted by ``alpha`` (its decoded /SMask):
+    an Indexed image through its palette, CMYK/Separation like a fill colour (``_components_to_rgb``)."""
+    import numpy as np
+
+    try:
+        w, h = int(xobj.get("/Width", 0)), int(xobj.get("/Height", 0))
+        bpc = int(xobj.get("/BitsPerComponent", 8))
+        if w <= 0 or h <= 0 or w * h > _SMASK_MAX_PIXELS or xobj.get("/ImageMask", False):
+            return None
+        space = xobj.get("/ColorSpace")
+        raw = xobj.read_bytes()
+        if isinstance(space, pikepdf.Array) and str(space[0]) == "/Indexed":
+            n, family = _components(space[1])
+            hival = int(space[2])
+            lookup = space[3]
+            table = lookup.read_bytes() if isinstance(lookup, pikepdf.Stream) else bytes(lookup)
+            if n <= 0 or len(table) < (hival + 1) * n:
+                return None
+            palette = np.frombuffer(table, dtype=np.uint8)[: (hival + 1) * n].reshape(-1, n) / 255.0
+            comps = palette[np.clip(_samples(raw, bpc, w, h), 0, hival)]
+        else:
+            n, family = _components(space)
+            if n <= 0:
+                return None
+            comps = _samples(raw, bpc, w * n, h).reshape(h, w, n) / float((1 << bpc) - 1)
+        weight = alpha
+        if weight.shape != (h, w):
+            from PIL import Image
+
+            weight = np.asarray(Image.fromarray(alpha.astype(np.float32), mode="F").resize((w, h)))
+        total = float(weight.sum())
+        if total <= 0:
+            return None
+        mean = (comps * weight[:, :, None]).sum(axis=(0, 1)) / total
+        rgb = _components_to_rgb([float(v) for v in mean], family)
+        return tuple(round(v, 4) for v in rgb) if rgb is not None else None
+    except Exception:
+        log.debug("soft stencil colour not decoded", exc_info=True)
         return None
 
 
@@ -714,6 +797,8 @@ class _Walker:
             cs_name = _colorspace_name(xobj)
             indexed = cs_name.startswith("Indexed")
             stencil = image_mask or bpc == 1 or indexed
+            core_alpha, smask, pixel_rgb = (_soft_stencil(xobj) if (stencil and has_smask)
+                                            else (None, None, None))
             self.st.image_paints.append(ImagePaint(
                 page=page_index, path=path, op_index=op_index, name=name, objgen=objgen, ctm=ctm,
                 device_rect=(min(xs), min(ys), max(xs), max(ys)),
@@ -724,7 +809,7 @@ class _Walker:
                 # an /ImageMask stencil is painted in the current fill colour; other images carry their own
                 fill_rgb=fill[1] if image_mask else None, fill_alpha=fill[2],
                 paint_order=self._next_paint(),
-                smask_alpha=_smask_core_alpha(xobj) if (stencil and has_smask) else None))
+                smask_alpha=core_alpha, smask=smask, pixel_rgb=pixel_rgb))
             if group_stack:
                 group_stack[-1]["paints"].append(op_index)
                 group_stack[-1]["images"].append(name)

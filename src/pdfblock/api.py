@@ -215,6 +215,24 @@ def _clamp_rect(r: Rect, page_w: float, page_h: float) -> Rect:
     return Rect(x=x, y=y, w=w, h=h)
 
 
+def _is_confirmed_shadow_layer(b: DetectedBlock) -> bool:
+    """An absorbed shadow layer (High, or staff chose Use as shadow) — not a possible-shadow candidate,
+    which stays a visible, movable block until staff decide."""
+    return (b.content_role == "text_shadow" and b.shadow_of is not None
+            and shadows.REVIEW_REASON not in b.review_reasons)
+
+
+def _keep_shadow_fields(b: DetectedBlock, before: Optional[DetectedBlock]) -> None:
+    """A client that predates ``blur``/``source_detail`` sends a shadow without them; keep the stored
+    values instead of resetting them to their defaults."""
+    if b.shadow is None or before is None or before.shadow is None:
+        return
+    sent = b.shadow.model_fields_set
+    kept = {f: getattr(before.shadow, f) for f in ("blur", "source_detail") if f not in sent}
+    if kept:
+        b.shadow = b.shadow.model_copy(update=kept)
+
+
 @app.put("/documents/{doc_id}/blocks")
 def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
     doc = jobstore.get_document(doc_id)
@@ -227,6 +245,13 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
         # dropped it, so moving/resizing rect never shifts where the original placeholder is removed.
         if b.origin_rect is None and b.id in prior:
             b.origin_rect = prior[b.id].origin_rect or prior[b.id].rect
+        _keep_shadow_fields(b, prior.get(b.id))
+        if _is_confirmed_shadow_layer(b):
+            # an absorbed shadow layer belongs to its field's artwork, not to the canvas: it never
+            # moves, whatever geometry a (stale) client sends for it
+            if b.id in prior and prior[b.id].origin_rect is not None:
+                b.origin_rect = prior[b.id].origin_rect
+            b.rect = b.origin_rect or b.rect
         # Server-side geometry validation (both-ends invariant).
         if 0 <= b.page < len(doc.pages):
             pb = doc.pages[b.page]
