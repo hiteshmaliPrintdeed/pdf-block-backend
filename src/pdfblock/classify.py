@@ -8,8 +8,10 @@ brand name or object id is ever hardcoded (S1/S3). Thresholds are module constan
 the real corpus during verification.
 
 Public API: ``classify_document(blocks, structure, page_heights) -> list[DetectedBlock]`` — mutates each
-block's role fields in place and returns the block list with a text block's own stencil/shadow image
-blocks removed (they are not editable pictures).
+block's role fields in place and returns the block list. A text block's own stencil/shadow image block is
+never an editable picture: it is marked a provisional ``text_shadow`` (issue ``STENCIL_CANDIDATE``) and
+resolved by :func:`shadows.attach_shadows` — paired as a drop shadow, or dropped as the text's own
+rendering.
 """
 
 from __future__ import annotations
@@ -27,6 +29,9 @@ _BRAND_HIGH = 0.75     # ≥ ⇒ confidently a brand wordmark/logo → protected
 _BRAND_LOW = 0.50      # [_BRAND_LOW, _BRAND_HIGH) ⇒ uncertain → preserve + requires_review (staff confirm)
 _STENCIL_OVERLAP = 0.5  # image∩text / min-area for an image block to be a text block's baked rendering
 _ISOLATION_FACTOR = 2.0  # a text block whose nearest-neighbour gap exceeds this × its height is "isolated"
+# issue tag on an image block pass 1 found to be a text block's own stencil — resolved by
+# shadows.attach_shadows (a drop shadow is kept and paired; anything else is dropped as before)
+STENCIL_CANDIDATE = "stencil_over_text"
 
 # customer-field signals — presence of any means the text is a real field, not branding
 _RE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
@@ -131,9 +136,10 @@ def classify_document(
     blocks: list[DetectedBlock], structure: analysis.Structure, page_heights: list[float],
     preserve_authoritative_roles: bool = False,
 ) -> list[DetectedBlock]:
-    """Assign ``content_role``/``role_confidence``/``protected``/``editable`` to every block and drop the
-    image blocks that are really a text block's baked stencil/shadow. Mutates in place; returns the kept
-    blocks.
+    """Assign ``content_role``/``role_confidence``/``protected``/``editable`` to every block and mark the
+    image blocks that are really a text block's baked stencil/shadow as provisional ``text_shadow``
+    candidates (non-editable, not exported) for :func:`shadows.attach_shadows`. Mutates in place;
+    returns the blocks.
 
     When ``preserve_authoritative_roles`` is True, any block that already carries a ``content_role``
     (e.g. an embedded OPS ``dynamic_text`` field) is left untouched in every role pass, so an
@@ -143,7 +149,6 @@ def classify_document(
     text_blocks = [b for b in blocks if b.kind == "text"]
 
     # ── pass 1: suppress a text block's own stencil/shadow image (S1 multi-signal) ──
-    suppressed: set[str] = set()
     for b in blocks:
         if b.kind != "image":
             continue
@@ -169,13 +174,18 @@ def classify_document(
             for tb in text_blocks
         )
         if over_text:
-            suppressed.add(b.id)  # drop: it is a text_shadow, not an editable image
+            # a text block's own stencil: never an editable image. Kept as a provisional text_shadow
+            # candidate for shadows.attach_shadows, which scores it as a drop shadow (and drops it, as
+            # before, when it is just the text's own rendering).
+            _set_role(b, "text_shadow", 0.6, editable=False, protected=False)
+            if STENCIL_CANDIDATE not in b.issues:
+                b.issues.append(STENCIL_CANDIDATE)
         else:
             # a stencil with no text block of its own — keep but flag for review rather than guess
             _set_role(b, "manual_review", 0.4, editable=False, protected=True,
                       review=True, reason="unassociated_stencil")
 
-    kept = [b for b in blocks if b.id not in suppressed]
+    kept = list(blocks)
 
     # ── pass 2: brand wordmark / logo vs editable field (S3 multi-signal, confidence-scored) ──
     for b in kept:

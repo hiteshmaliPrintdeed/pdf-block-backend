@@ -3,7 +3,7 @@
 OnPrintShop exports carry their editable field definitions under each page's
 ``/PieceInfo /PDFlib /Private /Blocks`` dictionary (one entry per field: ``/Type /Block``,
 ``/Subtype /Text``, ``/Rect``, ``/Name``, ``/fontname``, ``/fontsize``, ``/fillcolor``,
-``/fitmethod``, optionally ``/position``). When a PDF already carries these, they are the
+``/fitmethod``, optionally ``/position`` and the Composite ``/shadow``). When a PDF already carries these, they are the
 authoritative editable set and must be used verbatim instead of re-deriving fields heuristically.
 
 This module is the exact INVERSE of :func:`pdfblock.blocks._block_dict` (and its ``_FIT`` /
@@ -21,7 +21,7 @@ import logging
 import pikepdf
 from pikepdf import Name
 
-from .contracts import Color, DetectedBlock, PageBox, Rect
+from .contracts import Color, DetectedBlock, PageBox, Rect, TextShadow
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +87,53 @@ def _color_from_fillcolor(fillcolor) -> Color | None:
     except Exception:
         log.exception("failed to parse /fillcolor %r", fillcolor)
     return None
+
+
+def _shadow_color(fillcolor) -> Color:
+    """``/fillcolor`` of a shadow in DeviceRGB / DeviceGray / DeviceCMYK; black when absent/unknown."""
+    try:
+        if fillcolor is not None and len(fillcolor) >= 2:
+            space = str(fillcolor[0])
+            values = [round(_num(c) or 0.0, 6) for c in fillcolor[1]]
+            kind = {"/DeviceRGB": ("rgb", 3), "/DeviceGray": ("gray", 1), "/DeviceCMYK": ("cmyk", 4)}
+            if space in kind and len(values) == kind[space][1]:
+                return Color(space=kind[space][0], values=values)
+    except Exception:
+        log.exception("failed to parse shadow /fillcolor %r", fillcolor)
+    return Color(space="rgb", values=[0.0, 0.0, 0.0])
+
+
+def _offset_pt(value, fontsize: float | None) -> float:
+    """One PDFlib shadow offset: a number (points) or a percentage of the font size ("5%")."""
+    n = _num(value)
+    if n is not None:
+        return n
+    text = str(value).strip()
+    if text.endswith("%"):
+        pct = _num(text[:-1])
+        if pct is not None:
+            return pct / 100.0 * (fontsize or 0.0)
+    raise ValueError(f"unreadable shadow offset {value!r}")
+
+
+def _shadow_from_dict(shadow, fontsize: float | None) -> TextShadow | None:
+    """Read a PDFlib text-block ``/shadow`` Composite back into a :class:`TextShadow` — the inverse of
+    ``blocks._shadow_dict``: PDFlib's offset y is +UP, the editor's +down, so y is negated. PDFlib's
+    default offset {5% -5%} applies when ``/offset`` is absent. PDFlib shadows are opaque (opacity 1)."""
+    if shadow is None or not isinstance(shadow, pikepdf.Dictionary):
+        return None
+    try:
+        offset = shadow.get(Name.offset)
+        if offset is not None and len(offset) >= 2:
+            dx, dy = _offset_pt(offset[0], fontsize), _offset_pt(offset[1], fontsize)
+        else:
+            dx, dy = _offset_pt("5%", fontsize), _offset_pt("-5%", fontsize)
+        return TextShadow(enabled=True, color=_shadow_color(shadow.get(Name.fillcolor)),
+                          offset_x=round(dx, 3), offset_y=round(-dy, 3) + 0.0, opacity=1.0,
+                          source="detected", confidence=1.0)
+    except Exception:
+        log.exception("failed to parse /shadow %r", shadow)
+        return None
 
 
 def _align_from_position(position) -> str:
@@ -219,6 +266,7 @@ def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[Dete
                     color = _color_from_fillcolor(bdict.get(Name.fillcolor))
                     fitting = _fitting_from_fitmethod(bdict.get(Name.fitmethod))
                     align = _align_from_position(bdict.get(Name.position))
+                    shadow = _shadow_from_dict(bdict.get(Name("/shadow")), size)
 
                     occ = occurrences.get(name, 0)
                     occurrences[name] = occ + 1
@@ -244,6 +292,7 @@ def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[Dete
                         role_confidence=_CONF_EMBEDDED,
                         editable=True,
                         protected=False,
+                        shadow=shadow,
                     ))
                 except Exception:
                     log.exception("read_pdflib_blocks: skipping malformed block %r on page %d",

@@ -60,6 +60,23 @@ class Rect(BaseModel):
     h: float
 
 
+class TextShadow(BaseModel):
+    """A drop shadow drawn under a text block's (customer) text.
+
+    Offsets are PDF points in the designer frame (top-left origin, +y down — same as ``Rect``).
+    Exported to OPS as the PDFlib ``shadow`` text property, which is opaque: ``opacity`` is
+    approximated at export by pre-blending the color toward the local background (see shadows.py).
+    """
+
+    enabled: bool = True
+    color: Color = Field(default_factory=lambda: Color(space="rgb", values=[0.0, 0.0, 0.0]))
+    offset_x: float = 1.0   # pt, + = right
+    offset_y: float = 1.0   # pt, + = down
+    opacity: float = Field(0.5, ge=0.0, le=1.0)
+    source: Literal["detected", "manual"] = "manual"
+    confidence: float = 1.0  # detection score; < 0.8 ⇒ a disabled suggestion awaiting review
+
+
 class ProtectedRegion(BaseModel):
     """A page region that cleanup must not alter (logo/vehicle/face/brand art). PDF points, top-left."""
 
@@ -117,6 +134,11 @@ class DetectedBlock(BaseModel):
     cleanup_confidence: float = 1.0        # 0..1 confidence the cleanup was clean (low ⇒ review)
     requires_review: bool = False          # the export could not clean this block safely on its own
     review_reasons: list[str] = Field(default_factory=list)  # human-readable reasons review is needed
+    # Drop shadow drawn under this (text) block's customer text — detected from the artwork or set by
+    # staff. None ⇒ no shadow. A medium-confidence detection is stored here with enabled=False.
+    shadow: Optional[TextShadow] = None
+    # On a ``text_shadow`` block: the id of the text block it is the baked shadow of (erased with it).
+    shadow_of: Optional[str] = None
 
 
 class FontRequirement(BaseModel):
@@ -150,6 +172,7 @@ class Document(BaseModel):
     id: str
     filename: str
     kind: Literal["pdf", "ai", "idml"]
+    origin: Literal["upload", "scratch"] = "upload"  # scratch = a blank page built by POST /documents/blank
     status: DocStatus = "uploaded"
     input_key: str
     normalized_key: Optional[str] = None  # the working PDF (ai/idml normalized to pdf)

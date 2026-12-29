@@ -20,7 +20,7 @@ import logging
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import analysis, imageio, inpaint
+from . import analysis, imageio, inpaint, shadows
 from .analysis import GlyphRun
 from .contracts import DetectedBlock, PageBox, ProtectedRegion
 
@@ -92,10 +92,17 @@ def _write_container(pdf, owner, instr) -> None:
 
 
 def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedBlock],
-                   pages: list[PageBox]) -> int:
+                   pages: list[PageBox], keep_glyphs: set | None = None,
+                   keep_dos: set | None = None) -> int:
     """Remove the glyphs of each removable block from the content streams that draw them, per glyph and
     per container (page or nested form). A clip group whose every glyph is removed is dropped whole
-    (so its clipped image paint stops); a partly-removed show-op is split to preserve advancement."""
+    (so its clipped image paint stops); a partly-removed show-op is split to preserve advancement.
+
+    ``keep_glyphs`` ((path, op_index, glyph_index)) and ``keep_dos`` ((page, page Do index)) are artwork
+    another block keeps — a text copy or stencil left in place as a possible/dismissed shadow — that
+    lies inside a removed block's band and must survive it."""
+    keep_glyphs = keep_glyphs or set()
+    keep_dos = keep_dos or set()
     # all glyph runs grouped by (path, op_index) — the full glyph set of each show-op
     op_glyphs: dict[tuple, list[GlyphRun]] = {}
     for g in structure.glyph_runs:
@@ -103,8 +110,12 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
 
     drops_by_path: dict[tuple, dict[int, set]] = {}
     for b in removable:
+        if b.kind == "image" and b.content_role == "text_shadow":
+            continue  # a stencil shadow is removed by its form's Do below, never by glyph band
         ph = pages[b.page].height_pt
         for g in analysis.glyphs_in_block(structure, b, ph):
+            if (g.path, g.op_index, g.glyph_index) in keep_glyphs:
+                continue
             drops_by_path.setdefault(g.path, {}).setdefault(g.op_index, set()).add(g.glyph_index)
 
     # form_text: drop the single page-level `Do /FmN` that paints the block's solo-form stencil. Only the
@@ -116,7 +127,7 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
             continue
         ph = pages[b.page].height_pt
         ip = analysis.form_stencil_for_block(structure, b, ph)
-        if ip is not None and ip.page_do_index is not None:
+        if ip is not None and ip.page_do_index is not None and (b.page, ip.page_do_index) not in keep_dos:
             page_path = (("page", b.page),)
             op_drops_by_path.setdefault(page_path, set()).add(ip.page_do_index)
 
@@ -193,7 +204,11 @@ def clean_placeholders(
 
     Phase 1 — structural removal: classify every exported block from the PDF structure and remove the
     glyphs of ``vector_text``/``clipping_text`` placeholders from the content streams (lossless; the
-    true artwork behind them is revealed).
+    true artwork behind them is revealed). An absorbed baked drop shadow (a ``text_shadow`` block whose
+    parent is exported, see :mod:`shadows`) is removed with it at the shadow's own origin_rect — a
+    vector copy from the content stream, a stencil by dropping its solo form's ``Do`` — so no ghost of
+    the old shadow remains under the shadow OPS draws on the customer's text. A copy kept as artwork (a
+    possible or dismissed shadow) survives the removal of the field it overlaps.
 
     Phase 2 — glyph-level inpainting: for text that is baked into a raster image (``raster_text`` or a
     hybrid whose baked copy survives removal), repair only the glyph pixels of the covering image in its
@@ -208,19 +223,30 @@ def clean_placeholders(
     structure = structure or analysis.analyze_structure(pdf_bytes)
 
     exported = [b for b in blocks if b.exported]
-    for b in exported:
+    # absorbed baked shadows of exported fields: erased at their own origin_rect (structurally only —
+    # the parent's own cleanup covers any baked raster residue under it)
+    shadow_ids = shadows.shadow_cleanup_ids(blocks)
+    baked_shadows = [b for b in blocks if b.id in shadow_ids]
+    for b in exported + baked_shadows:
         if b.origin_rect is None:
             b.origin_rect = b.rect
         ph = pages[b.page].height_pt if b.page < len(pages) else 0.0
         b.text_class = analysis.classify_block(structure, b, ph)
 
     # ── phase 1: structural removal ─────────────────────────────────────────
-    removable = [b for b in exported if b.text_class in _STRUCTURAL]
+    removable = [b for b in exported + baked_shadows if b.text_class in _STRUCTURAL]
+    for b in baked_shadows:
+        if b.text_class not in _STRUCTURAL:
+            log.info("baked shadow %s (%s) is not structurally removable; left in the artwork",
+                     b.name, b.text_class)
     mid = pdf_bytes
     if removable:
+        removing_ids = {b.id for b in removable}
+        keep_glyphs = shadows.kept_copy_glyphs(structure, blocks, removing_ids, pages)
+        keep_dos = shadows.kept_stencil_dos(structure, blocks, removing_ids, pages)
         pdf = pikepdf.open(io.BytesIO(pdf_bytes))
         try:
-            _apply_removal(pdf, structure, removable, pages)
+            _apply_removal(pdf, structure, removable, pages, keep_glyphs, keep_dos)
             buf = io.BytesIO()
             pdf.save(buf)
             mid = buf.getvalue()
@@ -347,6 +373,7 @@ def _flag(b: DetectedBlock, reason: str) -> None:
 #   /ID int, /Rect [llx lly urx ury] (bottom-left origin), /fillcolor+/strokecolor [/DeviceRGB [...]],
 #   /backgroundcolor+/bordercolor [/None], /fitmethod, and (text blocks) /position [x 50] — the
 #   horizontal anchor OnPrintShop reads for alignment. Under /PieceInfo/PDFlib/Private/Blocks.
+#   A text block with an enabled shadow adds the PDFlib Composite /shadow (see _shadow_dict).
 _FIT = {"asis": Name.nofit, "shrink": Name.auto, "cutoff": Name.clip}
 # OPS/PDFlib textline alignment is the x% of the /position anchor: 0 left, 50 center, 100 right
 # (matched against the real PDFSS exports; y stays 50 = vertical centre). Textline has no justify,
@@ -360,7 +387,23 @@ def _rgb(color) -> list[float] | None:
     return None
 
 
-def _block_dict(b: DetectedBlock, page_h: float, block_id: int) -> Dictionary:
+def _shadow_dict(shadow, color: tuple | None) -> Dictionary:
+    """PDFlib text-block ``shadow`` (Composite): ``<< /fillcolor [/DeviceRGB [r g b]] /offset [dx dy] >>``.
+
+    Offsets are absolute points; PDFlib's +y is UP while ``TextShadow.offset_y`` is +down (top-left
+    frame), so y is negated. ``color`` is the export colour (opacity pre-blended, see
+    :func:`shadows.export_shadow_colors`); None writes the shadow's own colour."""
+    rgb = color if color is not None else shadows.shadow_rgb(shadow.color)
+    dx = round(float(shadow.offset_x), 3) + 0.0
+    dy = round(-float(shadow.offset_y), 3) + 0.0
+    return Dictionary(
+        fillcolor=Array([Name.DeviceRGB, Array([round(float(v), 6) for v in rgb])]),
+        offset=Array([dx, dy]),
+    )
+
+
+def _block_dict(b: DetectedBlock, page_h: float, block_id: int,
+                shadow_color: tuple | None = None) -> Dictionary:
     llx = b.rect.x
     urx = b.rect.x + b.rect.w
     ury = page_h - b.rect.y
@@ -385,10 +428,17 @@ def _block_dict(b: DetectedBlock, page_h: float, block_id: int) -> Dictionary:
         if rgb:
             d[Name.fillcolor] = Array([Name.DeviceRGB, Array(rgb)])
             d[Name.strokecolor] = Array([Name.DeviceRGB, Array(rgb)])
+        if b.shadow is not None and b.shadow.enabled:
+            d[Name("/shadow")] = _shadow_dict(b.shadow, shadow_color)
     return d
 
 
-def inject_blocks(pdf_bytes: bytes, blocks: list[DetectedBlock], page_heights: list[float]) -> bytes:
+def inject_blocks(pdf_bytes: bytes, blocks: list[DetectedBlock], page_heights: list[float],
+                  shadow_colors: dict[str, tuple] | None = None) -> bytes:
+    """Write every exported block as a PDFlib Block. ``shadow_colors`` maps a block id to the export
+    colour of its shadow (opacity pre-blended by :func:`shadows.export_shadow_colors`); a block with
+    an enabled shadow and no entry gets its shadow's own colour."""
+    shadow_colors = shadow_colors or {}
     pdf = pikepdf.open(io.BytesIO(pdf_bytes))
     try:
         now = datetime.datetime.now(datetime.UTC).strftime("D:%Y%m%d%H%M%SZ")
@@ -400,7 +450,8 @@ def inject_blocks(pdf_bytes: bytes, blocks: list[DetectedBlock], page_heights: l
             page = pdf.pages[pidx]
             blocks_dict = Dictionary()
             for i, b in enumerate(items, start=1):
-                blocks_dict[Name("/" + b.name)] = _block_dict(b, page_heights[pidx], i)
+                blocks_dict[Name("/" + b.name)] = _block_dict(b, page_heights[pidx], i,
+                                                              shadow_colors.get(b.id))
             # /PluginVersion + /Version identify the file as a PDFlib Blocks container; OnPrintShop's
             # parser requires them (without them it reports "No Block Found"). Values and nesting match
             # the Illustrator-plugin exports OPS accepts (PDFSS/Acura_*.pdf: PluginVersion 6.1p3,

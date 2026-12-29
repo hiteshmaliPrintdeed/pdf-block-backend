@@ -7,15 +7,17 @@ Run:  uvicorn pdfblock.api:app --port 8070 --reload
 from __future__ import annotations
 
 import datetime
+import re
 import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from typing import Optional
 
-from . import classify, fontresolve, jobstore, processing, storage
+from . import blank, classify, fontresolve, jobstore, processing, storage
+from . import shadows
 from .config import get_settings
 from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview, Rect
 from .fonts import InvalidFont, normalize_font, validate_stored_font
@@ -59,6 +61,45 @@ def create_document(req: CreateDocumentReq) -> dict:
     doc = Document(id=doc_id, filename=req.filename, kind=kind, input_key=input_key)
     jobstore.save_document(doc)
     return {"document_id": doc_id, "upload": {"method": "PUT", "url": storage.presigned_put(input_key)}}
+
+
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class CreateBlankDocumentReq(BaseModel):
+    """A blank ("start from scratch") document. Sizes are the TRIM size in PDF points; the bleed is
+    added on every side (``blank.build_blank_pdf``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=80, description="Document name; stored as <name>.pdf")
+    width_pt: float = Field(ge=36, le=3600, description="Trim width in PDF points")
+    height_pt: float = Field(ge=36, le=3600, description="Trim height in PDF points")
+    pages: int = Field(ge=1, le=20, description="Number of blank pages")
+    bleed_pt: float = Field(ge=0, le=36, description="Bleed on every side in PDF points")
+
+    @field_validator("name")
+    @classmethod
+    def _safe_filename(cls, v: str) -> str:
+        stem = v.strip()
+        if stem.lower().endswith(".pdf"):
+            stem = stem[:-4]
+        stem = _UNSAFE_FILENAME_CHARS.sub("_", stem).strip("._-")
+        if not stem:
+            raise ValueError("name must contain at least one letter or digit")
+        return f"{stem}.pdf"
+
+
+@app.post("/documents/blank")
+def create_blank_document(req: CreateBlankDocumentReq) -> dict:
+    doc_id = uuid.uuid4().hex[:12]
+    pdf = blank.build_blank_pdf(req.width_pt, req.height_pt, req.pages, req.bleed_pt)
+    input_key = f"documents/{doc_id}/input/{req.name}"
+    storage.put_bytes(input_key, pdf, "application/pdf")
+    doc = Document(id=doc_id, filename=req.name, kind="pdf", origin="scratch", input_key=input_key)
+    jobstore.save_document(doc)
+    process_document.delay(doc_id)
+    return _document_view(doc)
 
 
 @app.post("/documents/{doc_id}/ingested")
@@ -137,11 +178,13 @@ class SaveBlocksReq(BaseModel):
 def _cleanup_signature(blocks: list[DetectedBlock]) -> frozenset:
     """What the cleaned substrate depends on: the exported/protected set at each block's frozen
     origin_rect. Unchanged by a move/resize of ``rect`` (cleanup runs at origin_rect), so comparing
-    this before/after a save tells us whether the substrate must be rebuilt."""
+    this before/after a save tells us whether the substrate must be rebuilt. An absorbed baked shadow
+    is erased whenever its parent is exported, so that membership is part of the signature too."""
+    erased_shadows = shadows.shadow_cleanup_ids(blocks)
     out = set()
     for b in blocks:
         r = b.origin_rect or b.rect
-        out.add((b.id, bool(b.exported), bool(b.protected),
+        out.add((b.id, bool(b.exported), bool(b.protected), b.id in erased_shadows,
                  round(r.x, 1), round(r.y, 1), round(r.w, 1), round(r.h, 1)))
     return frozenset(out)
 
@@ -355,7 +398,7 @@ def start_export(doc_id: str) -> dict:
         {"block_id": b.id, "name": b.name,
          "reasons": (b.review_reasons or ["requires_review"])}
         for b in doc.blocks
-        if b.content_role == "manual_review" or b.requires_review
+        if b.content_role == "manual_review" or shadows.review_blocks_export(b, doc.blocks)
     ]
     # Font gate: re-resolve against the current library (a just-uploaded font should unblock) and refuse
     # the export while any required font is unsatisfied, naming each missing font.
@@ -531,4 +574,37 @@ def assign_document_font(doc_id: str, req_key: str, req: AssignFontReq) -> dict:
         requirement.reasons = reasons
     doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
     jobstore.save_document(doc)
+    return _document_view(doc)
+
+
+# ── possible-shadow review (Track B) ─────────────────────────────────────────
+class ShadowActionReq(BaseModel):
+    action: shadows.ShadowAction  # "attach" (use as shadow) | "dismiss" (keep as artwork)
+
+
+@app.post("/documents/{doc_id}/blocks/{block_id}/shadow")
+def resolve_block_shadow(doc_id: str, block_id: str, req: ShadowActionReq) -> dict:
+    """Resolve a medium-confidence detected shadow on a text block (its copy's id is accepted too).
+
+    ``attach`` promotes it to the High path (the copy becomes an erased ``text_shadow``, the parent's
+    shadow is enabled); ``dismiss`` keeps the copy as artwork and drops the suggestion. When that
+    changes what cleanup erases, the substrate is invalidated and rebuilt like ``save_blocks`` does."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    _find_block(doc, block_id)
+    try:
+        changed = shadows.apply_shadow_action(doc, block_id, req.action)
+    except LookupError as e:
+        raise HTTPException(409, str(e)) from e
+    doc.protected_regions = classify.protected_regions_for(doc.blocks)
+    doc.variant_previews.pop("personalized", None)
+    doc.block_pdf_key = None
+    if changed:
+        doc.substrate_key = None
+        doc.variant_previews.pop("cleaned", None)
+        jobstore.save_document(doc)
+        rebuild_substrate.delay(doc_id)
+    else:
+        jobstore.save_document(doc)
     return _document_view(doc)

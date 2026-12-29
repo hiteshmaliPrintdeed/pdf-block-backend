@@ -11,7 +11,7 @@ import logging
 import zipfile
 
 from . import blocks as blocks_mod
-from . import classify, fontresolve, idml, ingest, jobstore, processing, storage
+from . import classify, fontresolve, idml, ingest, jobstore, processing, shadows, storage
 from .celery_app import app
 from .contracts import BlockedBlock, PagePreview
 from .config import get_settings
@@ -181,7 +181,7 @@ def export_document(export_id: str) -> None:
             BlockedBlock(block_id=b.id, name=b.name,
                          reasons=(b.review_reasons or ["requires_review"]))
             for b in doc.blocks
-            if b.requires_review or b.content_role == "manual_review"
+            if shadows.review_blocks_export(b, doc.blocks) or b.content_role == "manual_review"
         ]
         # Font gate (mirrors the sync pre-gate): re-resolve against the current library, then block the
         # whole ZIP while any required font is unsatisfied (missing full font / coverage gap).
@@ -204,7 +204,14 @@ def export_document(export_id: str) -> None:
             log.warning("export %s blocked by %d unresolved block(s)", export_id, len(blocking))
             return
 
-        block_pdf = blocks_mod.inject_blocks(substrate, doc.blocks, page_heights)
+        # PDFlib shadows are opaque: pre-blend each shadow's opacity toward the cleaned substrate under
+        # its footprint (one render per page that needs it), and warn where that is approximate.
+        shadow_colors, shadow_warnings = shadows.export_shadow_colors(
+            substrate, doc.blocks, float(cfg.preview_dpi), render=processing.render_page_png
+        )
+        doc.warnings = [w for w in doc.warnings if not shadows.is_shadow_warning(w)] + shadow_warnings
+        block_pdf = blocks_mod.inject_blocks(substrate, doc.blocks, page_heights,
+                                             shadow_colors=shadow_colors)
         # Ship the resolved FULL font under each satisfied block's /fontname (embedded-full or the S3
         # library/uploaded font), so OPS resolves a full font for every editable block.
         fonts = fontresolve.build_font_set(

@@ -15,6 +15,10 @@ graphics + text state, and emits a structural model of what is actually drawn:
 - **outlined-text candidates** — dense path-construction runs with no text ops (text converted to
   vector outlines by Illustrator/InDesign), flagged for confident-only removal (Improvement 7).
 
+Each glyph run and image paint also records the non-stroking paint state it was drawn with (fill colour
+as RGB, ``/ExtGState /ca`` alpha) and a page-wide paint order, which :mod:`shadows` uses to tell a baked
+drop shadow (painted first, offset, darker/translucent) from the text it shadows.
+
 ``classify_block`` maps a detected block's *origin* rect to this model to pick its cleanup class. No
 object ids or resource names are hardcoded — everything is derived from the structure.
 
@@ -90,6 +94,11 @@ class GlyphRun:
     group_id: Optional[int]  # index into Structure.clip_groups if inside a text-clip group
     font_name: str        # the Tf resource name that selected the font
     two_byte: bool = False  # the font is 2-byte (Type0/CID) — code encodes as 2 bytes when rebuilt
+    # — paint state at the show-op (shadow pairing, see shadows.py) —
+    fill_rgb: Optional[tuple] = None  # non-stroking colour as (r, g, b) 0..1; None = pattern/unknown
+    fill_alpha: float = 1.0           # non-stroking alpha (/ExtGState /ca)
+    paint_order: int = 0              # page-wide paint sequence (glyphs + image Dos), lower = beneath
+    font_size: float = 0.0            # effective glyph height in device points (Tf size × matrices)
 
 
 @dataclass
@@ -124,6 +133,11 @@ class ImagePaint:
     # — set after the full walk by _annotate_forms —
     page_do_index: Optional[int] = None  # op index of the page-level `Do /FmN` that introduces its form
     form_solo: bool = False    # the page-level form subtree paints ONLY this image and no visible glyphs
+    # — paint state at the Do (shadow pairing, see shadows.py) —
+    fill_rgb: Optional[tuple] = None  # an /ImageMask stencil paints in this fill colour; None otherwise
+    fill_alpha: float = 1.0           # non-stroking alpha (/ExtGState /ca) at the Do
+    paint_order: int = 0              # page-wide paint sequence shared with GlyphRun.paint_order
+    smask_alpha: Optional[float] = None  # stencil with a soft mask: its core opacity (0..1), if decoded
 
     @property
     def is_stencil(self) -> bool:
@@ -319,14 +333,111 @@ def _colorspace_name(image) -> str:
     return "unknown"
 
 
+def _clamp01(v: float) -> float:
+    return max(0.0, min(1.0, float(v)))
+
+
+def _cmyk_to_rgb(c: float, m: float, y: float, k: float) -> tuple:
+    return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+
+
+def _components_to_rgb(values: list[float], family: str) -> Optional[tuple]:
+    """Approximate RGB of a fill given its component values and colour-space family. A Separation /
+    DeviceN tint has an unknown alternate here, so it is approximated as a grey of equal darkness."""
+    vals = [_clamp01(v) for v in values]
+    if family in ("Separation", "DeviceN") and vals:
+        g = 1.0 - vals[0]
+        return (g, g, g)
+    if len(vals) == 1:
+        return (vals[0], vals[0], vals[0])
+    if len(vals) == 3:
+        return (vals[0], vals[1], vals[2])
+    if len(vals) == 4:
+        return _cmyk_to_rgb(*vals)
+    return None
+
+
+def _colorspace_family(resources, page_resources, name: str) -> tuple:
+    """(family, default rgb) for a ``cs`` operand: a device space name or a /ColorSpace resource."""
+    bare = name.lstrip("/")
+    if bare in ("DeviceGray", "G", "CalGray"):
+        return "DeviceGray", (0.0, 0.0, 0.0)
+    if bare in ("DeviceRGB", "RGB", "CalRGB", "Lab"):
+        return "DeviceRGB", (0.0, 0.0, 0.0)
+    if bare in ("DeviceCMYK", "CMYK"):
+        return "DeviceCMYK", (0.0, 0.0, 0.0)
+    if bare == "Pattern":
+        return "Pattern", None
+    cs = _resource(resources, "/ColorSpace", name) or _resource(page_resources, "/ColorSpace", name)
+    try:
+        if isinstance(cs, pikepdf.Name):
+            return _colorspace_family(None, None, str(cs))
+        if isinstance(cs, pikepdf.Array) and len(cs) >= 1:
+            head = str(cs[0]).lstrip("/")
+            if head == "ICCBased":
+                n = int(cs[1].get("/N", 3))
+                return {1: "DeviceGray", 4: "DeviceCMYK"}.get(n, "DeviceRGB"), (0.0, 0.0, 0.0)
+            if head in ("Separation", "DeviceN"):
+                return head, (0.0, 0.0, 0.0)
+            if head in ("CalGray", "CalRGB", "Lab"):
+                return _colorspace_family(None, None, head)
+            if head == "Pattern":
+                return "Pattern", None
+            return head, None
+    except Exception:
+        log.debug("colour space %s not resolved", name, exc_info=True)
+    return "unknown", None
+
+
+def _ext_gstate_alpha(resources, page_resources, name: str) -> Optional[float]:
+    """The /ca (non-stroking alpha) of an /ExtGState resource, or None if it sets none."""
+    gs = _resource(resources, "/ExtGState", name) or _resource(page_resources, "/ExtGState", name)
+    try:
+        if gs is not None and "/ca" in gs:
+            return _clamp01(float(gs["/ca"]))
+    except Exception:
+        log.debug("ExtGState %s /ca unreadable", name, exc_info=True)
+    return None
+
+
+_SMASK_MAX_PIXELS = 4_000_000  # decode a stencil's soft mask for its opacity only when this cheap
+
+
+def _smask_core_alpha(xobj) -> Optional[float]:
+    """Core opacity of a soft-masked stencil: the 95th percentile of its /SMask samples (a blurred drop
+    shadow fades out at its edges, so the mean would understate the opacity of its body)."""
+    try:
+        smask = xobj.get("/SMask")
+        if smask is None:
+            return None
+        w, h = int(smask.get("/Width", 0)), int(smask.get("/Height", 0))
+        if w <= 0 or h <= 0 or w * h > _SMASK_MAX_PIXELS:
+            return None
+        import numpy as np
+
+        arr = np.asarray(pikepdf.PdfImage(smask).as_pil_image().convert("L"), dtype=np.float32)
+        ink = arr[arr > 0]
+        if ink.size == 0:
+            return None
+        return round(float(np.percentile(ink, 95)) / 255.0, 3)
+    except Exception:
+        log.debug("soft mask opacity not decoded", exc_info=True)
+        return None
+
+
 class _Walker:
     def __init__(self, pdf, structure: Structure, page_resources):
         self.pdf = pdf
         self.st = structure
         self.page_resources = page_resources
+        self.paint_seq = 0  # page-wide paint order (one walker per page; forms share it)
+
+    def _next_paint(self) -> int:
+        self.paint_seq += 1
+        return self.paint_seq
 
     def walk(self, page_index: int, owner, resources, path: Path, base_ctm: tuple, depth: int,
-             seen_objgens: frozenset):
+             seen_objgens: frozenset, base_fill: tuple = ("DeviceGray", (0.0, 0.0, 0.0), 1.0)):
         try:
             instructions = list(pikepdf.parse_content_stream(owner))
         except Exception:
@@ -336,6 +447,10 @@ class _Walker:
 
         ctm = base_ctm
         ctm_stack: list[tuple] = []
+        # non-stroking paint state (colour-space family, rgb, alpha), saved/restored with q/Q; a form
+        # inherits the state current at its Do.
+        fill = base_fill
+        fill_stack: list[tuple] = []
         ts = _TextState()
         font_cache: dict[str, _FontMetrics] = {}
 
@@ -370,10 +485,13 @@ class _Walker:
             # ── graphics state ──
             if o == "q":
                 ctm_stack.append(ctm)
+                fill_stack.append(fill)
                 group_stack.append(dict(q_index=idx, glyphs=[], paints=[], images=[], has_cliptext=False))
             elif o == "Q":
                 if ctm_stack:
                     ctm = ctm_stack.pop()
+                if fill_stack:
+                    fill = fill_stack.pop()
                 if group_stack:
                     fr = group_stack.pop()
                     if fr["has_cliptext"]:
@@ -387,6 +505,37 @@ class _Walker:
                                 g.group_id = gid
             elif o == "cm":
                 ctm = mmul(mat6(operands), ctm)
+
+            # ── non-stroking paint state (fill colour + alpha) ──
+            elif o in ("g", "rg", "k"):
+                try:
+                    vals = [float(v) for v in operands]
+                    family = {"g": "DeviceGray", "rg": "DeviceRGB", "k": "DeviceCMYK"}[o]
+                    fill = (family, _components_to_rgb(vals, family), fill[2])
+                except Exception:
+                    log.debug("bad %s operands", o, exc_info=True)
+            elif o == "cs":
+                try:
+                    family, default = _colorspace_family(resources, self.page_resources, str(operands[0]))
+                    fill = (family, default, fill[2])
+                except Exception:
+                    log.debug("bad cs operands", exc_info=True)
+            elif o in ("sc", "scn"):
+                nums = [v for v in operands if not isinstance(v, pikepdf.Name)]
+                if len(nums) != len(operands) or fill[0] == "Pattern":
+                    fill = (fill[0], None, fill[2])   # a pattern fill has no single colour
+                else:
+                    try:
+                        fill = (fill[0], _components_to_rgb([float(v) for v in nums], fill[0]), fill[2])
+                    except Exception:
+                        fill = (fill[0], None, fill[2])
+            elif o == "gs":
+                try:
+                    ca = _ext_gstate_alpha(resources, self.page_resources, str(operands[0]))
+                except Exception:
+                    ca = None
+                if ca is not None:
+                    fill = (fill[0], fill[1], ca)
 
             # ── path construction (outlined-text heuristic) ──
             elif o in ("m", "l"):
@@ -480,15 +629,16 @@ class _Walker:
                         except Exception:
                             pass
                 elements = operands[0] if o == "TJ" else (operands[-1] if o == '"' else operands[0])
-                self._show(page_index, path, idx, ts, ctm, elements, o, font_metrics, group_stack)
+                self._show(page_index, path, idx, ts, ctm, elements, o, font_metrics, group_stack, fill)
 
             # record image / form Do
             if o == "Do":
-                self._do(page_index, path, idx, operands, resources, ctm, depth, seen_objgens, group_stack)
+                self._do(page_index, path, idx, operands, resources, ctm, depth, seen_objgens, group_stack,
+                         fill)
 
         flush_outlined(len(instructions))
 
-    def _show(self, page_index, path, op_index, ts, ctm, elements, op, font_metrics, group_stack):
+    def _show(self, page_index, path, op_index, ts, ctm, elements, op, font_metrics, group_stack, fill):
         fm = font_metrics(ts.tf_name)
         if op == "TJ":
             try:
@@ -526,12 +676,15 @@ class _Walker:
                 self.st.glyph_runs.append(GlyphRun(
                     page=page_index, path=path, op_index=op_index, glyph_index=gidx, code=code,
                     origin=(ox, oy), bbox=(min(xs), min(ys), max(xs), max(ys)), tr=ts.tr,
-                    width1000=w1000, group_id=None, font_name=ts.tf_name, two_byte=fm.two_byte))
+                    width1000=w1000, group_id=None, font_name=ts.tf_name, two_byte=fm.two_byte,
+                    fill_rgb=fill[1], fill_alpha=fill[2], paint_order=self._next_paint(),
+                    font_size=round((trm[2] ** 2 + trm[3] ** 2) ** 0.5, 3)))
                 gidx += 1
                 tx = (w0 * ts.tfs + ts.tc + (ts.tw if is_space else 0.0)) * ts.th
                 ts.tm = mmul((1.0, 0.0, 0.0, 1.0, tx, 0.0), ts.tm)
 
-    def _do(self, page_index, path, op_index, operands, resources, ctm, depth, seen_objgens, group_stack):
+    def _do(self, page_index, path, op_index, operands, resources, ctm, depth, seen_objgens, group_stack,
+            fill):
         try:
             name = str(operands[0])
         except Exception:
@@ -559,13 +712,19 @@ class _Walker:
             image_mask = bool(xobj.get("/ImageMask", False))
             has_smask = xobj.get("/SMask") is not None
             cs_name = _colorspace_name(xobj)
+            indexed = cs_name.startswith("Indexed")
+            stencil = image_mask or bpc == 1 or indexed
             self.st.image_paints.append(ImagePaint(
                 page=page_index, path=path, op_index=op_index, name=name, objgen=objgen, ctm=ctm,
                 device_rect=(min(xs), min(ys), max(xs), max(ys)),
                 colorspace=cs_name, width=w, height=h,
                 bpc=bpc, image_mask=image_mask, has_smask=has_smask,
-                indexed=cs_name.startswith("Indexed"),
-                in_form=any(step[0] == "form" for step in path[1:])))
+                indexed=indexed,
+                in_form=any(step[0] == "form" for step in path[1:]),
+                # an /ImageMask stencil is painted in the current fill colour; other images carry their own
+                fill_rgb=fill[1] if image_mask else None, fill_alpha=fill[2],
+                paint_order=self._next_paint(),
+                smask_alpha=_smask_core_alpha(xobj) if (stencil and has_smask) else None))
             if group_stack:
                 group_stack[-1]["paints"].append(op_index)
                 group_stack[-1]["images"].append(name)
@@ -583,7 +742,7 @@ class _Walker:
             form_res = xobj.get("/Resources") or resources
             sub_path = path + (("form", objgen, op_index),)
             self.walk(page_index, xobj, form_res, sub_path, form_ctm, depth + 1,
-                      seen_objgens | {objgen})
+                      seen_objgens | {objgen}, fill)
 
 
 def _page_do_step(path: Path):

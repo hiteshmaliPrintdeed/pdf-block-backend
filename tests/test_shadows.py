@@ -1,0 +1,416 @@
+"""Shadow detection and cleanup (Track B): pairing a baked drop shadow with the text it shadows.
+
+Synthetic one-page PDFs are built in-test with pikepdf content streams. Covers the High path (vector
+copy, translucent copy, ImageMask stencil, soft-mask stencil), the Medium path (nothing erased, copy
+flagged ``possible_shadow``, disabled suggestion on the parent) with the attach/dismiss action and its
+endpoint, and every negative that must stay separate artwork.
+
+Run by the user (manual-test mode).
+"""
+
+from __future__ import annotations
+
+import io
+import zlib
+
+import pikepdf
+import pytest
+from fastapi import HTTPException
+from pikepdf import Dictionary, Name
+from pydantic import ValidationError
+
+from pdfblock import analysis, api, processing, shadows
+from pdfblock import blocks as blocks_mod
+from pdfblock.contracts import Document
+
+PAGE_W, PAGE_H = 300.0, 200.0
+
+
+# ── synthetic PDFs ──────────────────────────────────────────────────────────
+def _pdf(content: bytes, xobjects: dict | None = None) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_W, PAGE_H))
+    regular = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+    bold = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1,
+                                        BaseFont=Name("/Helvetica-Bold")))
+    res = Dictionary(Font=Dictionary(F1=regular, F2=bold),
+                     ExtGState=Dictionary(GS1=Dictionary(ca=0.5)))
+    if xobjects:
+        res[Name.XObject] = Dictionary({Name("/" + k): v(pdf) for k, v in xobjects.items()})
+    page.obj.Resources = res
+    page.obj.Contents = pdf.make_stream(content)
+    buf = io.BytesIO()
+    pdf.save(buf)
+    return buf.getvalue()
+
+
+def _text(fill: bytes, x: float, y: float, words: bytes = b"Name Here", font: bytes = b"F1",
+          size: float = 24) -> bytes:
+    return (fill + b" BT /" + font + b" " + str(size).encode() + b" Tf "
+            + f"{x} {y}".encode() + b" Td (" + words + b") Tj ET\n")
+
+
+BLACK = _text(b"0 g", 50, 100)  # the field: black "Name Here", 24 pt, baseline (50, 100)
+
+
+def _detect(data: bytes):
+    blocks, _ = processing.detect_blocks(data, enable_ocr=False)
+    return blocks
+
+
+def _parent_and_copy(blocks):
+    texts = [b for b in blocks if b.kind == "text"]
+    parent = next(b for b in texts if b.shadow is not None) if any(b.shadow for b in texts) else None
+    copy = next((b for b in blocks if b.shadow_of is not None), None)
+    return parent, copy
+
+
+def _substrate(data: bytes, blocks) -> bytes:
+    _, pages = processing.analyze(data)
+    out, _ = blocks_mod.clean_placeholders(data, blocks, pages)
+    return out
+
+
+def _fills_left(pdf_bytes: bytes) -> set:
+    return {g.fill_rgb for g in analysis.analyze_structure(pdf_bytes).glyph_runs}
+
+
+def _assert_untouched_pair(blocks):
+    """Negative: both layers stay as detection produced them — no shadow, no text_shadow, no flag."""
+    texts = [b for b in blocks if b.kind == "text"]
+    assert all(b.shadow is None for b in texts)
+    assert all(b.content_role != "text_shadow" and b.shadow_of is None for b in blocks)
+    assert all(shadows.REVIEW_REASON not in b.review_reasons for b in blocks)
+
+
+# ── B1: paint state on the structure ────────────────────────────────────────
+def test_glyph_runs_record_fill_alpha_and_paint_order():
+    data = _pdf(b"q /GS1 gs " + _text(b"0.6 g", 52, 98, b"Ab") + b"Q " + _text(b"0 0 1 rg", 50, 100, b"Ab"))
+    runs = analysis.analyze_structure(data).glyph_runs
+    assert [g.fill_rgb for g in runs] == [(0.6, 0.6, 0.6)] * 2 + [(0.0, 0.0, 1.0)] * 2
+    assert [g.fill_alpha for g in runs] == [0.5, 0.5, 1.0, 1.0]
+    assert [g.paint_order for g in runs] == sorted(g.paint_order for g in runs)
+    assert runs[0].font_size == pytest.approx(24.0)
+
+
+def test_cmyk_fill_is_recorded_as_rgb():
+    runs = analysis.analyze_structure(_pdf(_text(b"0 0 0 1 k", 50, 100, b"A"))).glyph_runs
+    assert runs[0].fill_rgb == (0.0, 0.0, 0.0)
+
+
+# ── positive: High absorbs ──────────────────────────────────────────────────
+def test_grey_offset_copy_painted_first_is_absorbed():
+    data = _pdf(_text(b"0.6 g", 52, 98) + BLACK)
+    blocks = _detect(data)
+    parent, copy = _parent_and_copy(blocks)
+
+    assert parent.text == "Name Here" and copy.text == "Name Here"
+    assert parent.content_role == "dynamic_text" and parent.exported
+    s = parent.shadow
+    assert s.enabled and s.source == "detected" and s.confidence >= shadows.HIGH
+    assert (s.offset_x, s.offset_y) == pytest.approx((2.0, 2.0), abs=0.05)  # right 2, down 2
+    assert s.color.values == pytest.approx([0.6, 0.6, 0.6], abs=0.01)
+    assert s.opacity == pytest.approx(1.0)
+
+    assert copy.content_role == "text_shadow" and copy.shadow_of == parent.id
+    assert not copy.editable and not copy.exported and not copy.requires_review
+    assert copy.origin_rect is not None
+
+
+def test_absorbed_copy_is_absent_from_the_substrate():
+    data = _pdf(_text(b"0.6 g", 52, 98) + BLACK)
+    blocks = _detect(data)
+    _, copy = _parent_and_copy(blocks)
+    sub = _substrate(data, blocks)
+    assert _fills_left(sub) == set()
+    assert copy.cleanup == "remove"
+    # raster: nothing but white inside the copy's own rect
+    png, _w, _h = processing.render_page_png(sub, 0, 72)
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(png)).convert("L")
+    r = copy.origin_rect
+    crop = img.crop((int(r.x), int(r.y), int(r.x + r.w), int(r.y + r.h)))
+    assert min(crop.getdata()) > 250
+
+
+def test_translucent_copy_carries_its_alpha():
+    data = _pdf(b"q /GS1 gs " + _text(b"0 g", 52, 98) + b"Q " + _text(b"0 0 1 rg", 50, 100))
+    parent, copy = _parent_and_copy(_detect(data))
+    assert parent.shadow.enabled
+    assert parent.shadow.opacity == pytest.approx(0.5, abs=0.01)
+    assert parent.shadow.color.values == pytest.approx([0.0, 0.0, 0.0], abs=0.01)
+    assert copy.content_role == "text_shadow"
+
+
+def test_two_fields_with_the_same_shadow_are_both_absorbed():
+    data = _pdf(_text(b"0.6 g", 52, 98) + BLACK
+                + _text(b"0.6 g", 52, 48, b"Title Here") + _text(b"0 g", 50, 50, b"Title Here"))
+    blocks = _detect(data)
+    parents = [b for b in blocks if b.shadow is not None]
+    assert len(parents) == 2 and all(p.shadow.enabled for p in parents)
+    assert sum(1 for b in blocks if b.content_role == "text_shadow") == 2
+
+
+def _text_rect():
+    return _detect(_pdf(BLACK))[0].rect
+
+
+def _stencil_pdf(dx: float, dy: float, *, soft: bool = False, after: bool = False) -> bytes:
+    """A solo-form stencil the size of the text's box, offset by (dx right, dy down) points."""
+    r = _text_rect()
+    w, h = 16, 4
+
+    def image(pdf):
+        if soft:
+            smask = pdf.make_stream(zlib.compress(bytes([128]) * (w * h)), Type=Name.XObject,
+                                    Subtype=Name.Image, Width=w, Height=h, ColorSpace=Name.DeviceGray,
+                                    BitsPerComponent=8, Filter=Name.FlateDecode)
+            return pdf.make_stream(zlib.compress(bytes(2 * h)), Type=Name.XObject, Subtype=Name.Image,
+                                   Width=w, Height=h, ColorSpace=Name.DeviceGray, BitsPerComponent=1,
+                                   Filter=Name.FlateDecode, SMask=smask)
+        return pdf.make_stream(zlib.compress(bytes(2 * h)), Type=Name.XObject, Subtype=Name.Image,
+                               Width=w, Height=h, ImageMask=True, BitsPerComponent=1,
+                               Filter=Name.FlateDecode)
+
+    x, y = r.x + dx, PAGE_H - (r.y + r.h) - dy
+
+    def form(pdf):
+        return pdf.make_stream(f"q {r.w} 0 0 {r.h} {x} {y} cm /Im1 Do Q".encode(), Type=Name.XObject,
+                               Subtype=Name.Form, BBox=[0, 0, PAGE_W, PAGE_H],
+                               Resources=Dictionary(XObject=Dictionary(Im1=image(pdf))))
+
+    stencil = b"q 0.4 g /Fm1 Do Q\n"
+    return _pdf(BLACK + stencil if after else stencil + BLACK, {"Fm1": form})
+
+
+def test_imagemask_stencil_shadow_is_absorbed_and_erased():
+    data = _stencil_pdf(2, 2)
+    blocks = _detect(data)
+    parent, copy = _parent_and_copy(blocks)
+    assert copy.kind == "image" and copy.content_role == "text_shadow"
+    assert copy.shadow_of == parent.id and not copy.exported and not copy.editable
+    assert parent.shadow.enabled and parent.shadow.confidence >= shadows.HIGH
+    assert parent.shadow.color.values == pytest.approx([0.4, 0.4, 0.4], abs=0.01)  # the stencil's fill
+    assert (parent.shadow.offset_x, parent.shadow.offset_y) == pytest.approx((2.0, 2.0), abs=0.05)
+    sub = _substrate(data, blocks)
+    st = analysis.analyze_structure(sub)
+    assert st.image_paints == [] and st.glyph_runs == []
+
+
+def test_soft_mask_stencil_shadow_takes_its_mask_opacity():
+    data = _stencil_pdf(2, 2, soft=True)
+    parent, copy = _parent_and_copy(_detect(data))
+    assert copy.content_role == "text_shadow"
+    assert parent.shadow.enabled
+    assert parent.shadow.opacity == pytest.approx(128 / 255, abs=0.01)
+
+
+def test_zero_offset_stencil_is_the_texts_own_rendering_and_dropped_as_before():
+    blocks = _detect(_stencil_pdf(0, 0))
+    assert [b.kind for b in blocks] == ["text"]
+    assert blocks[0].shadow is None
+
+
+# ── medium: suggested, nothing erased ──────────────────────────────────────
+MEDIUM_PDF = _text(b"0.6 g", 56, 94) + BLACK  # offset 6 pt = 0.25 × size: plausible, not certain
+
+
+def test_medium_copy_is_flagged_and_the_parent_holds_a_disabled_suggestion():
+    blocks = _detect(_pdf(MEDIUM_PDF))
+    parent, copy = _parent_and_copy(blocks)
+    s = parent.shadow
+    assert not s.enabled and s.source == "detected"
+    assert shadows.MEDIUM <= s.confidence < shadows.HIGH
+    assert (s.offset_x, s.offset_y) == pytest.approx((6.0, 6.0), abs=0.05)
+    assert copy.shadow_of == parent.id
+    assert copy.requires_review and shadows.REVIEW_REASON in copy.review_reasons
+    assert copy.content_role == "dynamic_text"   # keeps its role …
+    assert not copy.exported                    # … but stays artwork (never erased while open)
+
+
+def test_medium_copy_is_not_erased_by_its_parents_cleanup():
+    data = _pdf(MEDIUM_PDF)
+    blocks = _detect(data)
+    assert _fills_left(_substrate(data, blocks)) == {(0.6, 0.6, 0.6)}
+
+
+def test_medium_copy_blocks_export_only_while_it_overlaps_an_exported_field():
+    blocks = _detect(_pdf(MEDIUM_PDF))
+    parent, copy = _parent_and_copy(blocks)
+    assert shadows.review_blocks_export(copy, blocks)
+    parent.exported = False
+    assert not shadows.review_blocks_export(copy, blocks)
+
+
+def _medium_doc():
+    data = _pdf(MEDIUM_PDF)
+    blocks = _detect(data)
+    _, pages = processing.analyze(data)
+    return data, Document(id="doc1", filename="m.pdf", kind="pdf", input_key="k", blocks=blocks,
+                          pages=pages)
+
+
+def test_attach_promotes_the_suggestion_to_the_high_path():
+    data, doc = _medium_doc()
+    parent, copy = _parent_and_copy(doc.blocks)
+    assert shadows.apply_shadow_action(doc, parent.id, "attach") is True
+    assert parent.shadow.enabled and parent.shadow.source == "detected"
+    assert parent.shadow.confidence >= shadows.HIGH
+    assert copy.content_role == "text_shadow" and copy.shadow_of == parent.id
+    assert not copy.editable and not copy.exported
+    assert not copy.requires_review and shadows.REVIEW_REASON not in copy.review_reasons
+    assert parent.id in {b.shadow_of for b in doc.blocks if b.id in shadows.shadow_cleanup_ids(doc.blocks)}
+    assert _fills_left(_substrate(data, doc.blocks)) == set()
+
+
+def test_attach_accepts_the_copy_id():
+    _, doc = _medium_doc()
+    parent, copy = _parent_and_copy(doc.blocks)
+    assert shadows.apply_shadow_action(doc, copy.id, "attach") is True
+    assert parent.shadow.enabled
+
+
+def test_dismiss_keeps_the_copy_as_artwork_and_drops_the_suggestion():
+    data, doc = _medium_doc()
+    parent, copy = _parent_and_copy(doc.blocks)
+    assert shadows.apply_shadow_action(doc, parent.id, "dismiss") is False  # nothing erased either way
+    assert parent.shadow is None
+    assert copy.shadow_of is None
+    assert not copy.requires_review and shadows.REVIEW_REASON not in copy.review_reasons
+    assert not copy.exported
+    assert _fills_left(_substrate(data, doc.blocks)) == {(0.6, 0.6, 0.6)}
+
+
+def test_dismiss_keeps_other_review_reasons():
+    _, doc = _medium_doc()
+    parent, copy = _parent_and_copy(doc.blocks)
+    copy.review_reasons.append("outlined_text_review")
+    shadows.apply_shadow_action(doc, parent.id, "dismiss")
+    assert copy.requires_review and copy.review_reasons == ["outlined_text_review"]
+
+
+def test_actions_reject_unknown_block_action_and_nothing_to_resolve():
+    _, doc = _medium_doc()
+    parent, _copy = _parent_and_copy(doc.blocks)
+    with pytest.raises(KeyError):
+        shadows.apply_shadow_action(doc, "nope", "attach")
+    with pytest.raises(ValueError):
+        shadows.apply_shadow_action(doc, parent.id, "explode")
+    shadows.apply_shadow_action(doc, parent.id, "dismiss")
+    with pytest.raises(LookupError):
+        shadows.apply_shadow_action(doc, parent.id, "attach")
+
+
+# ── the endpoint ───────────────────────────────────────────────────────────
+@pytest.fixture()
+def store(monkeypatch):
+    docs: dict = {}
+    rebuilds: list = []
+    monkeypatch.setattr(api.jobstore, "get_document", lambda doc_id: docs.get(doc_id))
+    monkeypatch.setattr(api.jobstore, "save_document", lambda doc: docs.__setitem__(doc.id, doc))
+    monkeypatch.setattr(api.storage, "presigned_get", lambda key: f"http://x/{key}")
+    monkeypatch.setattr(api.rebuild_substrate, "delay", lambda doc_id: rebuilds.append(doc_id))
+    return docs, rebuilds
+
+
+def test_shadow_endpoint_attach_rebuilds_the_substrate(store):
+    docs, rebuilds = store
+    _, doc = _medium_doc()
+    doc.substrate_key = "documents/doc1/substrate.pdf"
+    docs[doc.id] = doc
+    parent, copy = _parent_and_copy(doc.blocks)
+    view = api.resolve_block_shadow(doc.id, parent.id, api.ShadowActionReq(action="attach"))
+    by_id = {b["id"]: b for b in view["blocks"]}
+    assert by_id[parent.id]["shadow"]["enabled"] is True
+    assert by_id[copy.id]["content_role"] == "text_shadow"
+    assert by_id[copy.id]["requires_review"] is False
+    assert "possible_shadow" not in by_id[copy.id]["review_reasons"]
+    assert rebuilds == [doc.id] and docs[doc.id].substrate_key is None
+
+
+def test_shadow_endpoint_dismiss_does_not_rebuild(store):
+    docs, rebuilds = store
+    _, doc = _medium_doc()
+    doc.substrate_key = "documents/doc1/substrate.pdf"
+    docs[doc.id] = doc
+    parent, copy = _parent_and_copy(doc.blocks)
+    view = api.resolve_block_shadow(doc.id, parent.id, api.ShadowActionReq(action="dismiss"))
+    by_id = {b["id"]: b for b in view["blocks"]}
+    assert by_id[parent.id]["shadow"] is None
+    assert by_id[copy.id]["shadow_of"] is None and by_id[copy.id]["requires_review"] is False
+    assert rebuilds == [] and docs[doc.id].substrate_key == "documents/doc1/substrate.pdf"
+
+
+def test_shadow_endpoint_errors(store):
+    docs, _ = store
+    _, doc = _medium_doc()
+    docs[doc.id] = doc
+    parent, _copy = _parent_and_copy(doc.blocks)
+    with pytest.raises(HTTPException) as e404:
+        api.resolve_block_shadow(doc.id, "missing", api.ShadowActionReq(action="attach"))
+    assert e404.value.status_code == 404
+    with pytest.raises(HTTPException) as edoc:
+        api.resolve_block_shadow("nodoc", parent.id, api.ShadowActionReq(action="attach"))
+    assert edoc.value.status_code == 404
+    with pytest.raises(ValidationError):  # FastAPI answers 422 for this body
+        api.ShadowActionReq(action="explode")
+    api.resolve_block_shadow(doc.id, parent.id, api.ShadowActionReq(action="dismiss"))
+    with pytest.raises(HTTPException) as e409:
+        api.resolve_block_shadow(doc.id, parent.id, api.ShadowActionReq(action="attach"))
+    assert e409.value.status_code == 409
+
+
+def test_cleanup_signature_changes_when_a_shadows_parent_export_toggles():
+    blocks = _detect(_pdf(_text(b"0.6 g", 52, 98) + BLACK))
+    parent, _copy = _parent_and_copy(blocks)
+    before = api._cleanup_signature(blocks)
+    parent.exported = False
+    assert api._cleanup_signature(blocks) != before
+
+
+# ── negatives: separate artwork, nothing absorbed ──────────────────────────
+@pytest.mark.parametrize("content", [
+    _text(b"0.6 g", 60, 90) + BLACK,                     # large offset (> 0.35 × size)
+    _text(b"0.6 g", 53, 100) + BLACK,                    # offset on one axis only
+    _text(b"0.6 g", 52, 98, size=20) + BLACK,            # different size
+    _text(b"0.6 g", 52, 98, font=b"F2") + BLACK,         # different weight/font
+    _text(b"1 0 0 rg", 52, 98) + BLACK,                  # saturated, different hue (echo effect)
+    _text(b"0.95 g", 52, 98) + BLACK,                    # brighter near-white copy (highlight)
+], ids=["large_offset", "one_axis", "different_size", "different_font", "other_hue", "brighter"])
+def test_design_like_copies_stay_separate(content):
+    blocks = _detect(_pdf(content))
+    _assert_untouched_pair(blocks)
+    assert sum(1 for b in blocks if b.kind == "text" and b.exported) == 2
+
+
+def test_stencil_painted_on_top_of_the_text_is_not_a_shadow():
+    blocks = _detect(_stencil_pdf(2, 2, after=True))
+    _assert_untouched_pair(blocks)
+
+
+def test_same_words_repeated_as_a_pattern_are_not_a_shadow():
+    words = b"SALE"
+    content = (_text(b"0.6 g", 52, 98, words) + _text(b"0.6 g", 180, 100, words)
+               + _text(b"0.6 g", 50, 40, words) + _text(b"0.6 g", 180, 40, words)
+               + _text(b"0 g", 50, 100, words))
+    _assert_untouched_pair(_detect(_pdf(content)))
+
+
+def test_two_copies_where_neither_is_an_exported_field_are_not_paired():
+    data = _pdf(_text(b"0.6 g", 52, 98) + BLACK)
+    blocks = _detect(data)
+    for b in blocks:  # rewind detection's decision, then make both static artwork
+        b.shadow = None
+        b.shadow_of = None
+        b.content_role = "static_text"
+        b.exported = False
+        b.editable = False
+    structure = analysis.analyze_structure(data)
+    assert shadows.attach_shadows(blocks, structure, [PAGE_H]) == set()
+    _assert_untouched_pair(blocks)
+
+
+def test_a_document_without_copies_is_unchanged():
+    blocks = _detect(_pdf(BLACK))
+    assert len(blocks) == 1 and blocks[0].shadow is None and blocks[0].shadow_of is None

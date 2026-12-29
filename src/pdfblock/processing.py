@@ -27,7 +27,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from pypdf import PdfReader
 
-from . import analysis, classify, ocr, opsblocks
+from . import analysis, classify, ocr, opsblocks, shadows
 from .contracts import Color, DetectedBlock, PageBox, Rect
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,13 @@ _CONF_TEXT_AMBIGUOUS = 0.75
 _CONF_IMAGE = 0.4
 _CONF_OCR_CAP = 0.6           # OCR-recovered blocks never score above this (always review)
 _OCR_DEDUP_IOU = 0.3          # an OCR line overlapping a live block this much is a duplicate
+# offset-copy layers (a baked drop shadow / echo of the same text): looser than shadows.py's scoring on
+# purpose — this only keeps the two layers apart; shadows.attach_shadows decides what the copy is.
+_LAYER_SIZE_TOL = 0.30        # sizes within this fraction are candidate copies
+_LAYER_OFFSET_FACTOR = 0.60   # copies offset by at most this × size (or _LAYER_OFFSET_MIN_PT) on each axis
+_LAYER_OFFSET_MIN_PT = 6.0
+_LAYER_COLOR_DIFF = 0.04      # a channel difference above this = a different paint
+_LAYER_ALPHA_DIFF = 0.05
 
 _SUBSET_TAG = re.compile(r"^[A-Z]{6}\+")
 _ENC_SUFFIX = re.compile(r"-(Identity-H|Identity-V|UniGB[\w-]*|UniCNS[\w-]*|UniJIS[\w-]*|UniKS[\w-]*)$")
@@ -148,6 +155,21 @@ def _font_name(text_obj) -> str | None:
     return None
 
 
+def _own_text(text_obj, textpage) -> str:
+    """The text of this one text object (not of whatever lies inside its bounds — overlapping layers
+    of the same words would otherwise leak into each other)."""
+    try:
+        n = pdfium_c.FPDFTextObj_GetText(text_obj.raw, textpage.raw, None, 0)
+        if n <= 2:
+            return ""
+        buf = (ctypes.c_ushort * n)()
+        pdfium_c.FPDFTextObj_GetText(text_obj.raw, textpage.raw, buf, n)
+        return bytes(buf).decode("utf-16-le", "ignore").rstrip("\x00").strip()
+    except Exception:
+        log.debug("text object text unreadable", exc_info=True)
+        return ""
+
+
 def _font_size(text_obj) -> float | None:
     try:
         size = ctypes.c_float()
@@ -158,16 +180,18 @@ def _font_size(text_obj) -> float | None:
     return None
 
 
-def _fill_color(obj) -> Color | None:
+def _fill_rgba(obj) -> tuple[Color | None, float]:
+    """(fill colour, fill alpha 0..1) of a page object as pdfium reports it."""
     try:
         r = ctypes.c_uint(); g = ctypes.c_uint(); b = ctypes.c_uint(); a = ctypes.c_uint()
         if pdfium_c.FPDFPageObj_GetFillColor(
             obj.raw, ctypes.byref(r), ctypes.byref(g), ctypes.byref(b), ctypes.byref(a)
         ):
-            return Color(space="rgb", values=[r.value / 255, g.value / 255, b.value / 255])
+            return (Color(space="rgb", values=[r.value / 255, g.value / 255, b.value / 255]),
+                    a.value / 255)
     except Exception:
-        pass
-    return None
+        log.debug("fill colour unreadable", exc_info=True)
+    return None, 1.0
 
 
 def _lum(px) -> float:
@@ -255,6 +279,51 @@ class _Glyph:
     size: float
     font: str | None
     color: Color | None
+    order: int = 0       # paint order on the page (pdfium object order)
+    alpha: float = 1.0   # fill alpha
+    own_text: str = ""   # the object's own text (``text`` is read from its bounds and can bleed)
+
+
+def _paint_differs(a: _Glyph, b: _Glyph) -> bool:
+    if abs(a.alpha - b.alpha) > _LAYER_ALPHA_DIFF:
+        return True
+    if a.color is None or b.color is None:
+        return False
+    return max(abs(x - y) for x, y in zip(a.color.values, b.color.values)) > _LAYER_COLOR_DIFF
+
+
+def _split_duplicate_layers(glyphs: list[_Glyph]) -> tuple[list[_Glyph], list[_Glyph]]:
+    """Separate a baked offset copy of text (a drop shadow, an echo) from the text it copies.
+
+    Two text objects with the same text and size, a small offset and a different paint are drawn as
+    two layers; clustered together they would fuse into one garbled line ("NameName"). The copy
+    painted FIRST (beneath) goes to its own layer so each becomes its own block; whether the copy is a
+    shadow is then scored by :func:`shadows.attach_shadows` — nothing is decided here."""
+    copies: set[int] = set()
+    layered: list[_Glyph] = []
+    by_text: dict[str, list[_Glyph]] = {}
+    for g in glyphs:
+        by_text.setdefault(g.own_text or g.text, []).append(g)
+    pairs = ((a, b) for same in by_text.values() if len(same) > 1
+             for i, a in enumerate(same) for b in same[i + 1:])
+    for a, b in pairs:
+        lower, upper = (a, b) if a.order < b.order else (b, a)
+        size = max(lower.size, upper.size, 1.0)
+        if abs(lower.size - upper.size) > _LAYER_SIZE_TOL * size:
+            continue
+        dx, dy = lower.left - upper.left, lower.bottom - upper.bottom
+        reach = max(_LAYER_OFFSET_FACTOR * size, _LAYER_OFFSET_MIN_PT)
+        if abs(dx) > reach or abs(dy) > reach or (abs(dx) < 0.1 and abs(dy) < 0.1):
+            continue
+        if _paint_differs(lower, upper):
+            copies.add(id(lower))
+            layered += [lower, upper]
+    if not copies:
+        return glyphs, []
+    for g in layered:
+        # the two layers overlap, so text read from either's bounds holds both; use each object's own
+        g.text = g.own_text or g.text
+    return ([g for g in glyphs if id(g) not in copies], [g for g in glyphs if id(g) in copies])
 
 
 @dataclass
@@ -425,9 +494,9 @@ def detect_blocks(
             glyphs: list[_Glyph] = []
             images: list[tuple[float, float, float, float]] = []
             try:
-                for obj in page.get_objects(
+                for order, obj in enumerate(page.get_objects(
                     filter=(pdfium_c.FPDF_PAGEOBJ_TEXT, pdfium_c.FPDF_PAGEOBJ_IMAGE), max_depth=6
-                ):
+                )):
                     try:
                         left, bottom, right, top = obj.get_pos()
                     except Exception:
@@ -441,10 +510,12 @@ def detect_blocks(
                             text = ""
                         if not text:
                             continue
+                        fill, alpha = _fill_rgba(obj)
                         glyphs.append(
                             _Glyph(left, bottom, right, top, text,
                                    _effective_size(obj, top - bottom) or 0.0,
-                                   _font_name(obj), _fill_color(obj))
+                                   _font_name(obj), fill, order=order, alpha=alpha,
+                                   own_text=_own_text(obj, textpage) or text)
                         )
                     else:
                         images.append((left, bottom, right, top))
@@ -468,10 +539,15 @@ def detect_blocks(
                 )
                 return c or fallback
 
-            # text lines → blocks
-            line_blocks = _cluster_text_lines(glyphs)
+            # text lines → blocks. An offset copy painted beneath its text (a baked shadow/echo) is
+            # clustered on its own so the two never fuse into one line; its colour is its own fill (the
+            # raster under it is mostly the text on top). shadows.attach_shadows scores the pair later.
+            main_glyphs, copy_glyphs = _split_duplicate_layers(glyphs)
+            line_blocks = _cluster_text_lines(main_glyphs)
             align = _infer_align(line_blocks)
-            for i, lb in enumerate(line_blocks):
+            copy_lines = _cluster_text_lines(copy_glyphs)
+            copy_ids = {id(lb) for lb in copy_lines}
+            for i, lb in enumerate(line_blocks + copy_lines):
                 rect = Rect(x=round(lb.left, 2), y=round(ph - lb.top, 2),
                             w=round(lb.right - lb.left, 2), h=round(lb.top - lb.bottom, 2))
                 if rect.w <= _MIN_W or rect.h <= _MIN_H:
@@ -492,7 +568,8 @@ def detect_blocks(
                 blocks.append(DetectedBlock(
                     id=uuid.uuid4().hex[:12], name=_slug(lb.text, used, i), kind="text", page=pidx,
                     rect=rect, text=lb.text, font=font, size=lb.size or None,
-                    color=_rect_color(rect, lb.color),
+                    color=(lb.color or _rect_color(rect, None)) if id(lb) in copy_ids
+                    else _rect_color(rect, lb.color),
                     align=align, confidence=round(conf, 2), source="vector", issues=issues,
                 ))
 
@@ -570,7 +647,9 @@ def detect_blocks(
             if b.origin_rect is None:
                 b.origin_rect = b.rect
         # Content-role classification: assign each block its print purpose (editable field vs protected
-        # brand vs a text block's own baked stencil/shadow), and drop stencil/shadow "image" blocks.
+        # brand vs a text block's own baked stencil/shadow), then pair baked drop shadows with the text
+        # they shadow (scored; only strong evidence absorbs a copy — see shadows.py).
+        structure = None
         try:
             structure = analysis.analyze_structure(pdf_bytes)
             blocks = classify.classify_document(
@@ -579,6 +658,12 @@ def detect_blocks(
             )
         except Exception:
             log.exception("content-role classification failed; keeping raw detection")
+        if structure is not None:
+            try:
+                shadows.attach_shadows(blocks, structure, page_heights)
+            except Exception:
+                log.exception("shadow pairing failed; blocks kept as classified")
+                shadows.drop_unresolved_stencils(blocks)
         return blocks, warnings
     finally:
         doc.close()
