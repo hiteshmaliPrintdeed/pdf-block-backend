@@ -27,7 +27,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from pypdf import PdfReader
 
-from . import analysis, classify, ocr
+from . import analysis, classify, ocr, opsblocks
 from .contracts import Color, DetectedBlock, PageBox, Rect
 
 log = logging.getLogger(__name__)
@@ -391,11 +391,32 @@ def detect_blocks(
     warnings: list[str] = []
     used: set[str] = set()
     page_heights: list[float] = []
+    # Pages that already carry authoritative OnPrintShop/PDFlib block definitions. For each such page
+    # the embedded blocks are the editable set (authoritative); heuristic glyph/image/OCR detection is
+    # skipped on that page only. Other pages keep today's heuristic detection (mixed documents work).
+    embedded_pages: set[int] = opsblocks.has_pdflib_blocks(pdf_bytes)
+    embedded_by_page: dict[int, list[DetectedBlock]] = {}
+    if embedded_pages:
+        try:
+            _, page_boxes = analyze(pdf_bytes)
+            for eb in opsblocks.read_pdflib_blocks(pdf_bytes, page_boxes):
+                embedded_by_page.setdefault(eb.page, []).append(eb)
+        except Exception:
+            log.exception("failed to read embedded PDFlib blocks; falling back to heuristics")
+            embedded_pages = set()
+            embedded_by_page = {}
+    used_embedded = False
     try:
         for pidx in range(len(doc)):
             page = doc[pidx]
             pw, ph = page.get_size()
             page_heights.append(ph)
+
+            # Authoritative page: use its embedded OPS blocks and skip heuristic detection entirely.
+            if pidx in embedded_pages and embedded_by_page.get(pidx):
+                blocks.extend(embedded_by_page[pidx])
+                used_embedded = True
+                continue
             page_area = max(pw * ph, 1.0)
             fonts_here = page_fonts[pidx] if pidx < len(page_fonts) else []
             single_font = fonts_here[0] if len(fonts_here) == 1 else None
@@ -552,7 +573,10 @@ def detect_blocks(
         # brand vs a text block's own baked stencil/shadow), and drop stencil/shadow "image" blocks.
         try:
             structure = analysis.analyze_structure(pdf_bytes)
-            blocks = classify.classify_document(blocks, structure, page_heights)
+            blocks = classify.classify_document(
+                blocks, structure, page_heights,
+                preserve_authoritative_roles=used_embedded,
+            )
         except Exception:
             log.exception("content-role classification failed; keeping raw detection")
         return blocks, warnings

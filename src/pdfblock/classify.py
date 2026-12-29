@@ -128,11 +128,18 @@ def _set_role(b: DetectedBlock, role: str, conf: float, *, editable: bool, prote
 
 
 def classify_document(
-    blocks: list[DetectedBlock], structure: analysis.Structure, page_heights: list[float]
+    blocks: list[DetectedBlock], structure: analysis.Structure, page_heights: list[float],
+    preserve_authoritative_roles: bool = False,
 ) -> list[DetectedBlock]:
     """Assign ``content_role``/``role_confidence``/``protected``/``editable`` to every block and drop the
     image blocks that are really a text block's baked stencil/shadow. Mutates in place; returns the kept
-    blocks."""
+    blocks.
+
+    When ``preserve_authoritative_roles`` is True, any block that already carries a ``content_role``
+    (e.g. an embedded OPS ``dynamic_text`` field) is left untouched in every role pass, so an
+    authoritative field can never be silently downgraded. The default (False) keeps behaviour
+    identical for all existing callers (the passes already skip text blocks with a set role; the flag
+    makes that guarantee intentional and extends it across passes)."""
     text_blocks = [b for b in blocks if b.kind == "text"]
 
     # ── pass 1: suppress a text block's own stencil/shadow image (S1 multi-signal) ──
@@ -140,6 +147,8 @@ def classify_document(
     for b in blocks:
         if b.kind != "image":
             continue
+        if preserve_authoritative_roles and b.content_role is not None:
+            continue  # authoritative role already assigned — never reclassify
         ph = page_heights[b.page] if b.page < len(page_heights) else 0.0
         img_dev = analysis.block_rect_dev(b, ph)
         # structural signal: a solo-form stencil whose placement matches this image block
