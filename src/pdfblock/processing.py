@@ -670,9 +670,87 @@ def detect_blocks(
             except Exception:
                 log.exception("shadow pairing failed; blocks kept as classified")
                 shadows.drop_unresolved_stencils(blocks)
+        try:
+            _grow_brand_blocks(doc, blocks)
+        except Exception:
+            log.exception("brand block growth failed; brand blocks kept at their OCR rect")
         return blocks, warnings
     finally:
         doc.close()
+
+
+# ── brand block growth ───────────────────────────────────────────────────────
+_BRAND_GROW_SCALE = 2.0        # render scale (px per pt) for measuring the logo's ink
+_BRAND_BG_TOL = 12             # a frame pixel within this many grey levels of the median is background
+_BRAND_BG_MAX_OFF = 0.15       # grow only if at most this share of the frame is not background
+_BRAND_INK_DELTA = 40          # a pixel this far from the background is artwork ink
+_BRAND_GAP = 0.8               # ink within this × wordmark height of the box joins it
+_BRAND_MAX_W = 2.5             # grown box may be at most this × the wordmark's width …
+_BRAND_MAX_H = 8.0             # … and this × its height; larger means it is not one logo
+
+
+def _grow_brand_blocks(doc, blocks: list[DetectedBlock]) -> None:
+    """Grow an OCR'd brand wordmark ("ACURA") to the whole logo around it (emblem + word).
+
+    Only on a uniform background: the box grows by absorbing nearby artwork ink until no more ink lies
+    within a small gap of it. On a photo there is no clean edge, so the block keeps its OCR rect. Growth
+    stops (and is undone) if it would reach another block or exceed a plausible logo size.
+    """
+    import numpy as np
+
+    renders: dict[int, "np.ndarray"] = {}
+    s = _BRAND_GROW_SCALE
+    for b in blocks:
+        if b.content_role != "brand_wordmark" or b.source != "ocr":
+            continue
+        if b.page not in renders:
+            renders[b.page] = np.asarray(doc[b.page].render(scale=s).to_pil().convert("L"), dtype=np.int16)
+        img = renders[b.page]
+        H, W = img.shape
+        r = b.rect
+        gap = max(2, int(_BRAND_GAP * r.h * s))
+        x0, y0, x1, y1 = int(r.x * s), int(r.y * s), int((r.x + r.w) * s), int((r.y + r.h) * s)
+
+        def border(bx0, by0, bx1, by1):
+            bx0, by0, bx1, by1 = max(0, bx0), max(0, by0), min(W, bx1), min(H, by1)
+            if bx1 - bx0 < 3 or by1 - by0 < 3:
+                return np.array([], dtype=np.int16)
+            return np.concatenate([img[by0, bx0:bx1], img[by1 - 1, bx0:bx1],
+                                   img[by0:by1, bx0], img[by0:by1, bx1 - 1]])
+
+        # a wide frame around the word: on a plain background nearly all of it is one grey level (the
+        # emblem may cross part of it); on a photo most of it differs from its own median
+        fw, fh = int(r.w * s), int(r.h * s * 4)
+        ring = border(x0 - fw, y0 - fh, x1 + fw, y1 + fh)
+        if ring.size == 0:
+            continue
+        bg = float(np.median(ring))
+        if float(np.mean(np.abs(ring - bg) > _BRAND_BG_TOL)) > _BRAND_BG_MAX_OFF:
+            continue
+        ink = np.abs(img - bg) > _BRAND_INK_DELTA
+        for _ in range(40):
+            wx0, wy0, wx1, wy1 = max(0, x0 - gap), max(0, y0 - gap), min(W, x1 + gap), min(H, y1 + gap)
+            ys, xs = np.nonzero(ink[wy0:wy1, wx0:wx1])
+            if ys.size == 0:
+                break
+            nx0, ny0 = min(x0, wx0 + int(xs.min())), min(y0, wy0 + int(ys.min()))
+            nx1, ny1 = max(x1, wx0 + int(xs.max()) + 1), max(y1, wy0 + int(ys.max()) + 1)
+            if (nx0, ny0, nx1, ny1) == (x0, y0, x1, y1):
+                break
+            x0, y0, x1, y1 = nx0, ny0, nx1, ny1
+        grown = Rect(x=x0 / s, y=y0 / s, w=(x1 - x0) / s, h=(y1 - y0) / s)
+        if grown.w > _BRAND_MAX_W * r.w or grown.h > _BRAND_MAX_H * r.h:
+            continue
+        if any(o is not b and o.page == b.page
+               and o.content_role not in ("background", "decoration", "text_shadow") and _iou(
+                (grown.x, grown.y, grown.x + grown.w, grown.y + grown.h),
+                (o.rect.x, o.rect.y, o.rect.x + o.rect.w, o.rect.y + o.rect.h)) > 0
+               for o in blocks):
+            continue
+        if grown.w * grown.h <= r.w * r.h * 1.05:
+            continue
+        b.rect = grown
+        b.origin_rect = grown
 
 
 # ── optional clean-background validation ────────────────────────────────────

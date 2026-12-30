@@ -11,7 +11,7 @@ import logging
 import zipfile
 
 from . import blocks as blocks_mod
-from . import classify, fontresolve, idml, ingest, jobstore, processing, shadows, storage
+from . import classify, clipfix, fontresolve, idml, ingest, jobstore, processing, shadows, storage
 from .celery_app import app
 from .contracts import BlockedBlock, PagePreview
 from .config import get_settings
@@ -87,6 +87,10 @@ def process_document(doc_id: str) -> None:
         jobstore.save_document(doc)
         raw = storage.get_bytes(doc.input_key)
         pdf_bytes = ingest.normalize_to_pdf(doc.kind, raw)
+        if doc.kind in ("pdf", "ai"):
+            # paint under a provably empty clip is invisible, but pdfium paints it anyway (it can cover
+            # a logo); removing it keeps previews, OCR, cleanup and the export faithful to the file
+            pdf_bytes, _ = clipfix.drop_invisible_paints(pdf_bytes)
         doc.normalized_key = f"documents/{doc_id}/normalized.pdf"
         storage.put_bytes(doc.normalized_key, pdf_bytes, "application/pdf")
 
