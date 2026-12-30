@@ -1,7 +1,9 @@
 """Illustrator's own drop-shadow settings, read from an .ai file's private data.
 
 An Illustrator file saved "PDF Compatible" keeps its native document beside the PDF page, in the page's
-``/PieceInfo /Illustrator /Private`` dictionary as ``/AIPrivateData1`` … ``/AIPrivateDataN`` streams.
+``/PieceInfo /Illustrator /Private`` dictionary as ``/AIPrivateData1`` … ``/AIPrivateDataN`` streams; a
+PDF saved from Illustrator with "Preserve Illustrator Editing Capabilities" names the same parts
+``/AIPDFPrivateData1`` … ``/AIPDFPrivateDataN``. A re-save by another tool may Flate-compress them.
 Joined in numeric order they start with ``%AI24_ZStandard_Data`` (a Zstandard frame, Illustrator 2020+)
 or ``%AI12_CompressedData`` (zlib, older versions). Each live ``Adobe Drop Shadow`` effect in it carries
 its exact parameters — ``horz``/``vert`` offset (pt, +y down), ``opac``, ``blur`` (pt), ``blnd`` and
@@ -34,7 +36,8 @@ _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _MAX_COMPRESSED = 32 * 1024 * 1024   # joined private data above this is not read
 _MAX_OUTPUT = 64 * 1024 * 1024       # decompression stops (and gives up) past this many bytes
 _CHUNK = 1024 * 1024                 # decompressed bytes produced per step
-_PART_KEY = re.compile(r"^/AIPrivateData(\d+)$")
+# the native .ai parts, then the ones of an Illustrator-editable PDF; one family is read, never a mix
+_PART_KEYS = (re.compile(r"^/AIPrivateData(\d+)$"), re.compile(r"^/AIPDFPrivateData(\d+)$"))
 
 _EFFECT = re.compile(rb"\(Adobe Drop Shadow\)")
 _EFFECT_END = b"; /Dict"
@@ -75,14 +78,36 @@ def _private_dict(pdf: pikepdf.Pdf):
     return None
 
 
+def _part_bytes(part, name: str, room: int) -> bytes:
+    """One part's bytes, at most ``room`` of them (raises above that): as stored, or inflated when a
+    re-save put a plain /FlateDecode on it."""
+    raw = part.read_raw_bytes()
+    filters = part.get("/Filter")
+    if isinstance(filters, pikepdf.Array):
+        filters = filters[0] if len(filters) == 1 else (None if len(filters) == 0 else filters)
+    if filters is not None:
+        if filters != pikepdf.Name.FlateDecode or part.get("/DecodeParms") is not None:
+            raise _Unreadable(f"{name} carries an unsupported filter")
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(raw, room + 1)
+        if len(raw) <= room and not decoder.eof:
+            raise _Unreadable(f"{name} is truncated")
+    if len(raw) > room:
+        raise _Unreadable(f"private data larger than {_MAX_COMPRESSED} bytes")
+    return raw
+
+
 def _joined_parts(private) -> bytes:
-    """The ``/AIPrivateData`` parts joined in numeric order; ``b""`` when there are none (a PDF saved
+    """The private-data parts joined in numeric order; ``b""`` when there are none (a PDF saved
     without Illustrator editing data)."""
     parts: dict[int, object] = {}
-    for key in private.keys():
-        m = _PART_KEY.match(str(key))
-        if m:
-            parts[int(m.group(1))] = private[key]
+    for pattern in _PART_KEYS:
+        for key in private.keys():
+            m = pattern.match(str(key))
+            if m:
+                parts[int(m.group(1))] = private[key]
+        if parts:
+            break
     numbers = sorted(parts)
     if not numbers:
         return b""
@@ -96,15 +121,13 @@ def _joined_parts(private) -> bytes:
         part = parts[n]
         if not isinstance(part, pikepdf.Stream):
             raise _Unreadable(f"AIPrivateData{n} is not a stream")
-        if part.get("/Filter") is not None:
-            raise _Unreadable(f"AIPrivateData{n} carries an unsupported filter")
         total += int(part.get("/Length", 0))
         if total > _MAX_COMPRESSED:
             raise _Unreadable(f"private data larger than {_MAX_COMPRESSED} bytes")
-    joined = b"".join(parts[n].read_raw_bytes() for n in numbers)
-    if len(joined) > _MAX_COMPRESSED:
-        raise _Unreadable(f"private data larger than {_MAX_COMPRESSED} bytes")
-    return joined
+    joined = bytearray()
+    for n in numbers:
+        joined += _part_bytes(parts[n], f"AIPrivateData{n}", _MAX_COMPRESSED - len(joined))
+    return bytes(joined)
 
 
 def _zstd_frame_end(buf: bytes) -> int:

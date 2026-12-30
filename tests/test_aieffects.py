@@ -12,10 +12,12 @@ Run by the user (manual-test mode).
 from __future__ import annotations
 
 import logging
+import io
 import os
 import tracemalloc
 import zlib
 
+import pikepdf
 import pytest
 import zstandard
 
@@ -238,3 +240,53 @@ def test_corrupted_ai_upload_reaches_ready_with_measured_shadows(monkeypatch):
     assert parent.shadow.enabled and parent.shadow.source_detail == "measured"
     assert (parent.shadow.offset_x, parent.shadow.offset_y) == pytest.approx((1.0, 1.0), abs=0.1)
     assert any(b.content_role == "text_shadow" and b.shadow_of == parent.id for b in doc.blocks)
+
+
+# ── an Illustrator-editable PDF, and files re-saved by another tool ─────────
+def test_an_illustrator_editable_pdf_is_read_like_an_ai_file():
+    data = page_pdf(TEXT, private_parts=_split(_zstd(PRIVATE_TEXT)), numblock=3, part_key="AIPDFPrivateData")
+    assert aieffects.read_drop_shadows(data) == EXPECTED
+
+
+def test_the_two_part_families_are_never_mixed():
+    data = page_pdf(TEXT, private_parts=_split(_zstd(PRIVATE_TEXT)))
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        private = pdf.pages[0].obj.PieceInfo.Illustrator.Private
+        private["/AIPDFPrivateData4"] = pdf.make_stream(b"another document's part")
+        out = io.BytesIO()
+        pdf.save(out)
+    assert aieffects.read_drop_shadows(out.getvalue()) == EXPECTED
+
+
+def _refiltered(change) -> bytes:
+    data = page_pdf(TEXT, private_parts=[_zstd(PRIVATE_TEXT)])
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        change(pdf.pages[0].obj.PieceInfo.Illustrator.Private["/AIPrivateData1"])
+        out = io.BytesIO()
+        pdf.save(out, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none)
+    return out.getvalue()
+
+
+def test_parts_deflated_by_a_re_save_are_inflated():
+    flate = pikepdf.Name.FlateDecode
+    data = _refiltered(lambda p: p.write(zlib.compress(_zstd(PRIVATE_TEXT)), filter=flate))
+    assert aieffects.read_drop_shadows(data) == EXPECTED
+
+
+def test_a_deflated_part_stops_at_the_input_cap(monkeypatch, caplog):
+    monkeypatch.setattr(aieffects, "_MAX_COMPRESSED", 1024 * 1024)
+    bomb = zlib.compress(bytes(64 * 1024 * 1024))
+    data = _refiltered(lambda p: p.write(bomb, filter=pikepdf.Name.FlateDecode))
+    tracemalloc.start()
+    try:
+        assert aieffects.read_drop_shadows(data) == []
+        assert tracemalloc.get_traced_memory()[1] < 16 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
+    assert "larger than" in caplog.text
+
+
+def test_any_other_filter_is_unsupported(caplog):
+    data = _refiltered(lambda p: p.write(b"00>", filter=pikepdf.Name.ASCIIHexDecode))
+    assert aieffects.read_drop_shadows(data) == []
+    assert "unsupported filter" in caplog.text

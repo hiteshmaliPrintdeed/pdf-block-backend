@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import zlib
 
+import numpy as np
 import pikepdf
 import pytest
 from fastapi import HTTPException
@@ -24,7 +25,7 @@ from pydantic import ValidationError
 from pdfblock import analysis, api, processing, shadows
 from pdfblock import blocks as blocks_mod
 from pdfblock.aieffects import AiDropShadow
-from pdfblock.contracts import Document, Rect
+from pdfblock.contracts import DetectedBlock, Document, Rect, TextShadow
 from softshadow import SIZE, soft_shadow_pdf
 
 PAGE_W, PAGE_H = 300.0, 200.0
@@ -571,3 +572,161 @@ def test_save_blocks_lets_a_possible_shadow_move(store):
     api.save_blocks(doc.id, api.SaveBlocksReq(blocks=sent))
     saved = next(b for b in docs[doc.id].blocks if b.id == copy.id)
     assert saved.rect.x == pytest.approx(copy.rect.x + 40.0)
+
+
+# ── offsets measured by shape, not by centre of ink ─────────────────────────
+def test_uneven_ink_along_the_line_does_not_move_the_offset():
+    """The raster fades from left to right: its centre of ink moves, its shape's place doesn't."""
+    data = soft_shadow_pdf(0.5, 0.5, 0.5)
+    blocks = _detect(data)
+    parent, _ = _parent_and_copy(blocks)
+    structure = analysis.analyze_structure(data)
+    ip = next(p for p in structure.image_paints if p.has_smask)
+    ip.smask = ip.smask * np.linspace(1.0, 0.8, ip.smask.shape[1], dtype=np.float32)
+    pages = shadows._TextOnlyPages(data)
+    try:
+        m = shadows._measure_soft(ip, structure.glyphs_for_page(0), analysis.block_rect_dev(parent, PAGE_H),
+                                  SIZE, pages)
+    finally:
+        pages.close()
+    assert m.offset == pytest.approx((0.5, 0.5), abs=0.1) and m.corr >= shadows._CORR_HIGH
+
+
+def _measured(*offsets, blur=0.36, pixel=0.24, rgb=(0.0, 0.0, 0.0)) -> list:
+    """Soft pairs of separate fields on one page, measured at ``offsets``."""
+    pairs = []
+    for i, offset in enumerate(offsets):
+        parent = DetectedBlock(id=f"p{i}", name=f"p{i}", kind="text", page=0, rect=Rect(x=0, y=30 * i, w=90, h=9))
+        layer = shadows._Layer(rect=(0, 30 * i, 90, 30 * i + 9), size=9.0, font=None, rgb=rgb, soft=True)
+        pairs.append(shadows._Pair(kind="stencil", parent=parent, copy=None, p=layer, c=layer,
+                                   measure=shadows._Measure(offset=offset, corr=0.97, blur=blur, pixel=pixel)))
+    return pairs
+
+
+def test_one_effect_baked_a_pixel_apart_shares_its_median_offset():
+    pairs = _measured((0.34, 0.26), (0.29, 0.10), (0.32, 0.27), (0.36, 0.12))
+    shadows._agree_on_offsets(pairs)
+    assert {p.offset for p in pairs} == {(0.33, 0.19)}
+
+
+def test_different_shadows_on_a_page_keep_their_own_offsets():
+    pairs = _measured((0.3, 0.3), (0.4, 0.4), (1.5, 1.5)) + _measured((0.3, 0.3), rgb=(0.8, 0.0, 0.0))
+    shadows._agree_on_offsets(pairs)
+    assert [p.offset for p in pairs] == [(0.35, 0.35), (0.35, 0.35), (1.5, 1.5), (0.3, 0.3)]
+
+
+# ── OPS pages: the artwork tells what the block doesn't ─────────────────────
+def _ops_soft(offset) -> tuple:
+    """The soft-shadowed text under an embedded OPS field whose stored shadow has ``offset`` (None: none)."""
+    data = soft_shadow_pdf(1.0, 1.25, 0.5)
+    field = next(b for b in _detect(data) if b.kind == "text")
+    field.shadow = None if offset is None else TextShadow(offset_x=offset[0], offset_y=offset[1], opacity=1.0)
+    data = blocks_mod.inject_blocks(data, [field], [PAGE_H])
+    return data, _detect(data)
+
+
+@pytest.mark.parametrize("stored", [None, (0.0, 0.0)])
+def test_an_ops_field_without_an_offset_takes_it_from_the_artwork(stored):
+    data, blocks = _ops_soft(stored)
+    parent, copy = _parent_and_copy(blocks)
+    assert parent.shadow.source_detail == "measured" and parent.shadow.enabled
+    assert (parent.shadow.offset_x, parent.shadow.offset_y) == pytest.approx((1.0, 1.25), abs=0.1)
+    assert copy.kind == "image" and copy.content_role == "text_shadow"
+    left = analysis.analyze_structure(_substrate(data, blocks))
+    assert not left.image_paints  # the baked shadow is erased with its text
+
+
+def test_an_ops_shadow_with_an_offset_is_kept_as_stored():
+    _, blocks = _ops_soft((2.0, 3.0))
+    assert [b.kind for b in blocks] == ["text"]
+    s = blocks[0].shadow
+    assert (s.offset_x, s.offset_y, s.source_detail) == (2.0, 3.0, "ops")
+
+
+def test_a_zero_ops_offset_stays_when_the_artwork_has_no_shadow():
+    data = _pdf(BLACK)
+    field = _detect(data)[0]
+    field.shadow = TextShadow(offset_x=0.0, offset_y=0.0, opacity=1.0)
+    blocks = _detect(blocks_mod.inject_blocks(data, [field], [PAGE_H]))
+    s = blocks[0].shadow
+    assert len(blocks) == 1 and (s.offset_x, s.offset_y, s.source_detail) == (0.0, 0.0, "ops")
+
+
+# ── shadows from the matching .ai file ──────────────────────────────────────
+def _source_doc(store, monkeypatch, source: bytes, shadow=None):
+    """A stripped PDF (no text left) with one OPS field where the .ai has its text; ``source`` uploaded."""
+    docs, _ = store
+    placed = next(b for b in _detect(soft_shadow_pdf(1.0, 1.25, 0.5)) if b.kind == "text")
+    field = DetectedBlock(id="f1", name="Name", kind="text", page=0, rect=Rect(x=0, y=0, w=50, h=10),
+                          origin_rect=placed.rect, exported=True, shadow=shadow)  # moved by staff since
+    _, pages = processing.analyze(_pdf(b""))
+    doc = Document(id="d1", filename="s.pdf", kind="pdf", input_key="k", status="ready", blocks=[field],
+                   pages=pages, block_pdf_key="old.pdf")
+    docs[doc.id] = doc
+    monkeypatch.setattr(api.storage, "presigned_put", lambda key: f"http://put/{key}")
+    monkeypatch.setattr(api.storage, "get_bytes", lambda key: source)
+    return doc
+
+
+def _attach(name: str = "My card (1).ai"):
+    created = api.create_shadow_source("d1", api.ShadowSourceReq(filename=name))
+    return created["upload"]["url"], api.register_shadow_source("d1")
+
+
+def test_the_ai_files_shadow_lands_on_the_field_over_its_text(store, monkeypatch):
+    zero = TextShadow(offset_x=0, offset_y=0, opacity=1.0, source="detected", source_detail="ops")
+    doc = _source_doc(store, monkeypatch, soft_shadow_pdf(1.0, 1.25, 0.5), zero)
+    url, view = _attach()
+    assert url == "http://put/documents/d1/shadow_source/My_card_1_.ai"
+    assert view["shadow_match"] == {"matched": 1, "updated": 1}
+    s = store[0]["d1"].blocks[0].shadow
+    assert (s.offset_x, s.offset_y) == pytest.approx((1.0, 1.25), abs=0.1) and s.enabled
+    assert store[0]["d1"].block_pdf_key is None and doc.blocks[0].rect.x == 0
+
+
+def test_a_staff_shadow_survives_the_ai_file(store, monkeypatch):
+    mine = TextShadow(offset_x=5, offset_y=6)
+    _source_doc(store, monkeypatch, soft_shadow_pdf(1.0, 1.25, 0.5), mine)
+    _, view = _attach()
+    assert view["shadow_match"] == {"matched": 1, "updated": 0}
+    assert store[0]["d1"].blocks[0].shadow == mine
+
+
+def test_a_switched_off_shadow_gets_the_values_but_stays_off(store, monkeypatch):
+    off = TextShadow(enabled=False, offset_x=0, offset_y=0, source="detected", source_detail="ops")
+    _source_doc(store, monkeypatch, soft_shadow_pdf(1.0, 1.25, 0.5), off)
+    _attach()
+    s = store[0]["d1"].blocks[0].shadow
+    assert s.offset_x == pytest.approx(1.0, abs=0.1) and not s.enabled
+
+
+def test_an_ai_file_without_shadows_or_with_text_elsewhere_changes_nothing(store, monkeypatch):
+    for source, matched in ((_pdf(BLACK), 1), (_pdf(_text(b"0 g", 50, 30)), 0)):
+        _source_doc(store, monkeypatch, source)
+        _, view = _attach()
+        assert view["shadow_match"] == {"matched": matched, "updated": 0}
+        assert store[0]["d1"].blocks[0].shadow is None and store[0]["d1"].block_pdf_key == "old.pdf"
+
+
+def test_an_ai_file_that_does_not_fit_is_refused(store, monkeypatch):
+    other = pikepdf.new()
+    other.add_blank_page(page_size=(PAGE_W + 20, PAGE_H))
+    buf = io.BytesIO()
+    other.save(buf)
+    for source in (buf.getvalue(), b"%!PS-Adobe legacy ai", b"%PDF-1.6 broken"):
+        _source_doc(store, monkeypatch, source)
+        with pytest.raises(HTTPException) as e:
+            _attach()
+        assert e.value.status_code == 422 and store[0]["d1"].blocks[0].shadow is None
+
+
+def test_only_a_pdf_takes_an_ai_file(store, monkeypatch):
+    doc = _source_doc(store, monkeypatch, b"")
+    with pytest.raises(HTTPException) as not_ai:
+        api.create_shadow_source("d1", api.ShadowSourceReq(filename="card.pdf"))
+    with pytest.raises(HTTPException) as none_yet:
+        api.register_shadow_source("d1")
+    doc.kind = "ai"
+    with pytest.raises(HTTPException) as not_pdf:
+        api.create_shadow_source("d1", api.ShadowSourceReq(filename="card.ai"))
+    assert [e.value.status_code for e in (not_ai, none_yet, not_pdf)] == [422, 404, 422]

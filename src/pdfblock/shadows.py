@@ -30,7 +30,8 @@ import io
 import logging
 import math
 import re
-from dataclasses import dataclass, field
+import statistics
+from dataclasses import dataclass, field, replace
 from typing import Callable, Literal, Optional
 
 from . import aieffects, analysis
@@ -81,6 +82,11 @@ _GLYPH_PAD = 0.25       # the parent's glyph boxes, padded by this × font size,
 _GLYPH_PAD_MIN_PT = 0.3
 _MIN_INK = 1.0          # summed coverage (pixels) below this: nothing to measure
 _SIGMAS_PX = (0.0, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0)
+_SUPERSAMPLE = 4        # glyphs are rendered this much finer than the shadow's grid, then averaged down
+_MAX_RENDER_PX = 24_000_000  # … or less, to keep that render at most this big
+_MAX_GRID_PX = 6_000_000     # a shadow raster (with its search border) above this is not measured
+_AGREE_PX = 1.5         # one effect's offsets differ by at most this many raster pixels between texts
+_AGREE_BLUR = 0.25      # … and its blurs by at most this fraction
 _BLUR_PER_SIGMA = 1.0   # blur (pt) = this × the fitted Gaussian σ (Illustrator's drop-shadow blur ≈ σ)
 _TEXT_ONLY_OPS = frozenset({"q", "Q", "cm", "BT", "ET", "Tc", "Tw", "Tz", "TL", "Tf", "Tr", "Ts", "Td",
                             "TD", "Tm", "T*", "Tj", "TJ", "'", '"', "d0", "d1"})
@@ -171,9 +177,10 @@ class _Layer:
 class _Measure:
     """A soft raster shadow measured against its text's glyphs (top-left frame, +y down)."""
 
-    offset: tuple   # (dx, dy) pt: the shadow's coverage centroid minus the glyphs'
+    offset: tuple   # (dx, dy) pt: the shift at which the glyphs best match the shadow
     corr: float     # normalised cross-correlation of the shadow with the blurred, offset glyphs
     blur: float     # pt (``_BLUR_PER_SIGMA`` × the best-fitting Gaussian σ)
+    pixel: float = 0.0  # pt: size of the shadow's own raster pixel
 
 
 @dataclass
@@ -369,7 +376,7 @@ def _sig_shape(pair: _Pair) -> float:
     p, c = pair.p, pair.c
     pw, ph = p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]
     cw, ch = c.rect[2] - c.rect[0], c.rect[3] - c.rect[1]
-    if pair.kind == "stencil":
+    if pair.kind == "stencil" or c.soft:
         if c.soft:
             if pair.measure is None:
                 return 0.0  # a blurred shadow's image carries padding; its extent says nothing
@@ -580,21 +587,6 @@ class _TextOnlyPages:
         self.docs.clear()
 
 
-def _gauss(img, sigma: float):
-    """Separable Gaussian blur (zero outside the image)."""
-    import numpy as np
-
-    if sigma <= 0:
-        return img
-    r = max(1, int(math.ceil(3 * sigma)))
-    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
-    k /= k.sum()
-    h, w = img.shape
-    pad = np.pad(img, r)
-    tmp = sum(k[i] * pad[:, i:i + w] for i in range(2 * r + 1))
-    return sum(k[i] * tmp[i:i + h, :] for i in range(2 * r + 1))
-
-
 def _ncc(a, b) -> float:
     """Normalised cross-correlation of two same-shape arrays (0 when either is flat)."""
     a = a - a.mean()
@@ -616,19 +608,6 @@ def _box_mask(box: tuple, rect: tuple, width: int, height: int):
     return mask
 
 
-def _centroid(arr, rect: tuple) -> Optional[tuple]:
-    """Coverage-weighted centroid (device x, y) of ``arr`` laid over device ``rect``."""
-    import numpy as np
-
-    total = float(arr.sum())
-    if total < _MIN_INK:
-        return None
-    h, w = arr.shape
-    col = float((arr.sum(axis=0) * (np.arange(w) + 0.5)).sum()) / total
-    row = float((arr.sum(axis=1) * (np.arange(h) + 0.5)).sum()) / total
-    return (rect[0] + col * (rect[2] - rect[0]) / w, rect[3] - row * (rect[3] - rect[1]) / h)
-
-
 def _oriented_smask(ip: analysis.ImagePaint):
     """The /SMask samples as laid on the page (rows top→bottom, columns left→right), or None for an
     undecoded mask or a rotated/skewed placement."""
@@ -647,54 +626,120 @@ def _oriented_smask(ip: analysis.ImagePaint):
     return np.ascontiguousarray(m, dtype=np.float32)
 
 
+def _peak(a: float, m: float, z: float) -> float:
+    """Where the parabola through three equally spaced samples around a peak tops out, in samples from
+    the middle one (within ±0.5)."""
+    den = a - 2 * m + z
+    return max(-0.5, min(0.5, 0.5 * (a - z) / den)) if den < 0 else 0.0
+
+
+def _best_shift(alpha, spectrum, ink, reach_x: int, reach_y: int, sigma: float) -> tuple:
+    """(match, x, y): the pixel shift within ±reach at which ``ink``, blurred by ``sigma``, best covers
+    ``alpha``, and how alike the two then are.
+
+    Every shift is tried at once by cross-correlation (FFT; ``spectrum`` is ``alpha``'s and ``ink`` a
+    spectrum too), refined below one pixel. Both arrays carry ``reach`` pixels of empty border so no
+    shift wraps content around; the match is scored inside it, on the shadow's own raster — over the
+    border, any box of the right size would look like the text."""
+    import numpy as np
+
+    h, w = alpha.shape
+    fy, fx = np.fft.fftfreq(h)[:, None], np.fft.rfftfreq(w)[None, :]
+    blurred = ink * np.exp(-2.0 * (math.pi * sigma) ** 2 * (fx * fx + fy * fy)) if sigma > 0 else ink
+    corr = np.fft.irfft2(spectrum * np.conj(blurred), (h, w))
+    win = np.roll(corr, (reach_y, reach_x), (0, 1))[: 2 * reach_y + 1, : 2 * reach_x + 1]
+    y, x = (int(v) for v in np.unravel_index(int(win.argmax()), win.shape))
+    dx, dy = float(x - reach_x), float(y - reach_y)
+    if 0 < x < 2 * reach_x:
+        dx += _peak(float(win[y, x - 1]), float(win[y, x]), float(win[y, x + 1]))
+    if 0 < y < 2 * reach_y:
+        dy += _peak(float(win[y - 1, x]), float(win[y, x]), float(win[y + 1, x]))
+    moved = np.fft.irfft2(blurred * np.exp(-2j * math.pi * (fx * dx + fy * dy)), (h, w))
+    own = np.s_[reach_y:h - reach_y, reach_x:w - reach_x]
+    return _ncc(alpha[own], moved[own]), dx, dy
+
+
 def _measure_soft(ip: analysis.ImagePaint, glyphs: list, parent_dev: tuple, size: float,
                   pages: Optional[_TextOnlyPages]) -> Optional[_Measure]:
     """Measure a soft raster shadow against the glyphs of the text it lies under, by shape.
 
-    Only the parent's own show-ops are rendered (text-only, black), at the shadow's own pixel size,
-    bounded by the parent's box (``parent_dev`` ∪ its glyph boxes, padded). Offset: the shadow's
-    alpha-weighted centroid minus the glyphs' — blur spreads coverage symmetrically, so the centroid
-    is unaffected by it. Then the glyphs, shifted by that offset onto the shadow's grid, are blurred at
-    candidate σ and compared with the shadow by normalised cross-correlation: the best σ is the blur,
-    its correlation the shape match. None when anything is missing (no render, undecoded mask,
+    Only the parent's own show-ops are rendered (text-only, black), over the shadow's own pixel grid,
+    bounded by the parent's box (``parent_dev`` ∪ its glyph boxes, padded). The glyphs, blurred at
+    candidate σ, are slid over the shadow's mask: the shift with the highest normalised
+    cross-correlation is the offset, the best σ the blur, that correlation the shape match. (Comparing
+    the two centroids instead is not reliable: on a line many times wider than the offset, a fraction
+    of a percent more ink at one end moves the centroid by as much as the shadow itself.) The glyphs are
+    rendered finer than the shadow's grid and averaged down, because pdfium snaps small text to whole
+    pixels, which would quantise the offset. None when anything is missing (no render, undecoded mask,
     rotated placement, no ink)."""
+    import numpy as np
+
     alpha = _oriented_smask(ip)
-    if alpha is None or pages is None or not glyphs:
+    if alpha is None or pages is None or not glyphs or float(alpha.sum()) < _MIN_INK:
         return None
     h, w = alpha.shape
     rect = ip.device_rect
     pt_x, pt_y = (rect[2] - rect[0]) / w, (rect[3] - rect[1]) / h
-    pad = max(_GLYPH_PAD_MIN_PT, _GLYPH_PAD * size)
-    gx0, gy0, gx1, gy1 = _union(_group_bbox(glyphs), parent_dev, pad)
-    gw = max(1, int(math.ceil((gx1 - gx0) / pt_x)))
-    gh = max(1, int(math.ceil((gy1 - gy0) / pt_y)))
-    box = (gx0, gy1 - gh * pt_y, gx0 + gw * pt_x, gy1)
-    ink = pages.ink(ip.page, glyphs, box, gw, gh)
+    reach_pt = max(_PAIR_REACH * size, _PAIR_REACH_MIN_PT)
+    rx, ry = int(math.ceil(reach_pt / pt_x)), int(math.ceil(reach_pt / pt_y))
+    gw, gh = w + 2 * rx, h + 2 * ry
+    if gw * gh > _MAX_GRID_PX:
+        return None
+    grid = (rect[0] - rx * pt_x, rect[1] - ry * pt_y, rect[2] + rx * pt_x, rect[3] + ry * pt_y)
+    fine = max(1, min(_SUPERSAMPLE, int(math.sqrt(_MAX_RENDER_PX / (gw * gh)))))
+    ink = pages.ink(ip.page, glyphs, grid, gw * fine, gh * fine)
     if ink is None:
         return None
-    c_glyph = _centroid(ink, box)
-    c_shadow = _centroid(alpha, rect)
-    if c_glyph is None or c_shadow is None:
+    pad = max(_GLYPH_PAD_MIN_PT, _GLYPH_PAD * size)
+    ink = ink * _box_mask(_union(_group_bbox(glyphs), parent_dev, pad), grid, gw * fine, gh * fine)
+    ink = ink.reshape(gh, fine, gw, fine).mean(axis=(1, 3))
+    if float(ink.sum()) < _MIN_INK:
         return None
-    ddx, ddy = c_shadow[0] - c_glyph[0], c_shadow[1] - c_glyph[1]
-    # the glyphs moved by the offset, on the shadow's own grid
-    src = (rect[0] - ddx, rect[1] - ddy, rect[2] - ddx, rect[3] - ddy)
-    shifted = pages.ink(ip.page, glyphs, src, w, h)
-    if shifted is None:
-        return None
-    shifted = shifted * _box_mask(box, src, w, h)
-    scores = [(_ncc(alpha, _gauss(shifted, s)), s) for s in _SIGMAS_PX]
-    best = max(range(len(scores)), key=lambda i: scores[i][0])
-    corr, sigma = scores[best]
-    if 0 < best < len(scores) - 1:
+    alpha = np.pad(alpha, ((ry, ry), (rx, rx)))
+    spectrum, ink = np.fft.rfft2(alpha), np.fft.rfft2(ink)
+    fits = [(*_best_shift(alpha, spectrum, ink, rx, ry, s), s) for s in _SIGMAS_PX]
+    best = max(range(len(fits)), key=lambda i: fits[i][0])
+    corr, dx, dy, sigma = fits[best]
+    if 0 < best < len(fits) - 1:
         # parabolic refinement of σ between the neighbouring candidates
-        (c0, s0), (c2, s2) = scores[best - 1], scores[best + 1]
-        den = c0 - 2 * corr + c2
-        if den < 0:
-            t = max(-0.5, min(0.5, 0.5 * (c0 - c2) / den))
-            sigma += t * ((s2 - sigma) if t > 0 else (sigma - s0))
+        t = _peak(fits[best - 1][0], corr, fits[best + 1][0])
+        sigma += t * (fits[best + 1][3] - sigma if t > 0 else sigma - fits[best - 1][3])
     blur = _BLUR_PER_SIGMA * sigma * (pt_x + pt_y) / 2.0
-    return _Measure(offset=(round(ddx, 3), round(-ddy, 3)), corr=round(corr, 3), blur=round(blur, 3))
+    return _Measure(offset=(round(dx * pt_x, 3), round(dy * pt_y, 3)), corr=round(corr, 3),
+                    blur=round(blur, 3), pixel=max(pt_x, pt_y))
+
+
+def _agree_on_offsets(pairs: list[_Pair]) -> None:
+    """Soft shadows of one page that look like one effect (same colour and blur, offsets within
+    ``_AGREE_PX`` raster pixels) share their median offset.
+
+    Illustrator bakes each shadow on a whole-pixel grid, so the same effect lands up to a pixel off from
+    one text to the next; the median of several is closer to the setting than any one of them. Shadows
+    further apart than that are different effects and keep their own offsets."""
+    left = [p for p in pairs if p.measure is not None and p.measure.corr >= _CORR_HIGH]
+
+    def alike(a: _Pair, b: _Pair) -> bool:
+        ma, mb = a.measure, b.measure
+        tol = _AGREE_PX * min(ma.pixel, mb.pixel)
+        ca, cb = a.c.rgb, b.c.rgb
+        return (a.parent.page == b.parent.page
+                and abs(ma.offset[0] - mb.offset[0]) <= tol and abs(ma.offset[1] - mb.offset[1]) <= tol
+                and abs(ma.blur - mb.blur) <= max(_AGREE_BLUR * max(ma.blur, mb.blur), ma.pixel / 2.0)
+                and (ca is None or cb is None
+                     or max(abs(x - y) for x, y in zip(ca, cb)) <= _CONSISTENT_RGB))
+
+    while left:
+        group = max(([q for q in left if alike(p, q)] for p in left), key=len)
+        if len(group) < 2:
+            return
+        offset = tuple(round(statistics.median(q.measure.offset[i] for q in group), 3) for i in (0, 1))
+        for q in group:
+            log.info("shadow of %s: offset %s taken as %s, agreed by %d shadows", q.parent.name,
+                     q.measure.offset, offset, len(group))
+        taken = {id(q) for q in group}
+        for q in group:
+            q.measure = replace(q.measure, offset=offset)
+        left = [p for p in left if id(p) not in taken]
 
 
 def _match_effect(pair: _Pair, effects: list) -> Optional[aieffects.AiDropShadow]:
@@ -807,12 +852,58 @@ def _codes(glyphs: list) -> tuple:
     return tuple(g.code for g in sorted(glyphs, key=lambda g: (round(-g.origin[1], 1), g.origin[0])))
 
 
+def _awaits_shadow(b: DetectedBlock) -> bool:
+    """An exported embedded OPS field whose shadow the artwork may still tell: it has none, or one stored
+    without an offset (it would lie exactly under its text, so it says nothing of where it falls)."""
+    if b.kind != "text" or b.text or not b.exported:
+        return False
+    return b.shadow is None or (b.shadow.source_detail == "ops" and not b.shadow.offset_x
+                                and not b.shadow.offset_y)
+
+
+def _embedded_soft_pairs(blocks, structure, page_heights,
+                         pages: Optional[_TextOnlyPages] = None) -> list[_Pair]:
+    """The soft (blurred) stencils under embedded OPS fields, measured against the placeholder glyphs in
+    the artwork. An OPS page has no image blocks, so they come straight from the page structure; one that
+    can't be measured is left alone — the field's box says nothing about where its shadow falls."""
+    pairs = []
+    fields = [b for b in blocks if _awaits_shadow(b)]
+    for ip in structure.image_paints if fields and pages is not None else []:
+        if not (ip.is_stencil and ip.form_solo and ip.has_smask):
+            continue
+        ph = page_heights[ip.page] if ip.page < len(page_heights) else 0.0
+        rect = _dev_to_tl(ip.device_rect, ph)
+        over = [(b, _overlap_fraction(rect, _rect_tuple(b))) for b in fields if b.page == ip.page]
+        parent, overlap = max(over, key=lambda bf: bf[1], default=(None, 0.0))
+        if overlap < _MIN_OVERLAP:
+            continue
+        glyphs = _glyphs_in_tl(structure, ip.page, _rect_tuple(parent), ph)
+        if not glyphs:
+            continue
+        size = sorted(g.font_size for g in glyphs)[len(glyphs) // 2] or _size_of(parent)
+        try:
+            measure = _measure_soft(ip, glyphs, _group_bbox(glyphs), size, pages)
+        except Exception:
+            log.exception("soft shadow of %s not measured", parent.name)
+            measure = None
+        if measure is None:
+            continue
+        alpha = ip.fill_alpha * (ip.smask_alpha if ip.smask_alpha is not None else _SOFT_DEFAULT_ALPHA)
+        p_layer = _layer_from_glyphs(_dev_to_tl(_group_bbox(glyphs), ph), size, None, glyphs,
+                                     _block_rgb(parent))
+        c_layer = _Layer(rect=rect, size=size, font=None, alpha=alpha, order=ip.paint_order, soft=True,
+                         rgb=ip.pixel_rgb if ip.pixel_rgb is not None else ip.fill_rgb)
+        pairs.append(_Pair(kind="embedded", parent=parent, copy=None, p=p_layer, c=c_layer,
+                           measure=measure))
+    return pairs
+
+
 def _embedded_pairs(blocks, structure, page_heights) -> list[_Pair]:
     """An embedded OPS field has no detected text, but its placeholder may be baked in the artwork with
     an offset copy beneath it: two paint groups under the field with the same glyph codes."""
     pairs = []
     for parent in blocks:
-        if parent.kind != "text" or parent.text or parent.shadow is not None or not parent.exported:
+        if not _awaits_shadow(parent):
             continue
         ph = page_heights[parent.page] if parent.page < len(page_heights) else 0.0
         size = _size_of(parent)
@@ -891,6 +982,9 @@ def _synth_copy_block(pair: _Pair, blocks: list[DetectedBlock]) -> DetectedBlock
         n += 1
     x0, y0, x1, y1 = pair.c.rect
     rect = Rect(x=round(x0, 2), y=round(y0, 2), w=round(x1 - x0, 2), h=round(y1 - y0, 2))
+    if pair.c.soft:
+        return DetectedBlock(id=f"{parent.id}s", name=name, kind="image", page=parent.page, rect=rect,
+                             origin_rect=rect, exported=False, editable=False)
     return DetectedBlock(id=f"{parent.id}s", name=name, kind="text", page=parent.page, rect=rect,
                          origin_rect=rect, font=parent.font, size=pair.c.size or None,
                          color=Color(space="rgb", values=list(pair.c.rgb)) if pair.c.rgb else None,
@@ -944,7 +1038,8 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
     glyph box (cleanup erases it there). Medium: nothing is erased — the copy is kept as artwork
     (``exported=False``), flagged ``requires_review`` / ``possible_shadow`` with ``shadow_of`` set, and
     the parent holds the suggestion with ``enabled=False``. Embedded-OPS pages report Medium pairs in
-    the log only (there is no copy block to flag). Low: untouched — except a pass-1 stencil candidate,
+    the log only (there is no copy block to flag); a shadow stored in the OPS block keeps its values
+    unless its offset is (0, 0), which the artwork may replace. Low: untouched — except a pass-1 stencil candidate,
     which is dropped as the classifier always did. Mutates ``blocks`` in place; returns the ids of the
     absorbed shadow blocks.
 
@@ -956,10 +1051,12 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
     try:
         pairs = (_vector_pairs(blocks, structure, page_heights)
                  + _stencil_pairs(blocks, structure, page_heights, pages)
-                 + _embedded_pairs(blocks, structure, page_heights))
+                 + _embedded_pairs(blocks, structure, page_heights)
+                 + _embedded_soft_pairs(blocks, structure, page_heights, pages))
     finally:
         if pages is not None:
             pages.close()
+    _agree_on_offsets(pairs)
     _score(pairs, blocks)
     absorbed: set[str] = set()
     used: set[str] = set()
@@ -981,6 +1078,43 @@ def attach_shadows(blocks: list[DetectedBlock], structure: analysis.Structure,
             _suggest(pair)
     drop_unresolved_stencils(blocks)
     return absorbed
+
+
+# ── shadows from the matching Illustrator file ──────────────────────────────
+def copy_shadows(blocks: list[DetectedBlock], source: list[DetectedBlock]) -> tuple[int, int]:
+    """Give the text fields of a document the shadows found in ``source``, the blocks detected in the
+    Illustrator file it was made from: (fields matched, shadows set).
+
+    A PDF whose placeholder text was removed before saving holds no trace of its shadows, but its fields
+    still lie where that text was. A field and a source text match when each overlaps the other more than
+    any other on the page, at the place they were detected (moving a field doesn't matter). A shadow set
+    by staff (``manual``) is never replaced, a switched-off one or an open suggestion gets the values but
+    stays off, and a field whose source text has no shadow keeps what it has."""
+    fields = [b for b in blocks if b.kind == "text" and b.exported and b.shadow_of is None]
+    texts = [b for b in source if b.kind == "text" and b.shadow_of is None]
+
+    def best(b: DetectedBlock, others: list[DetectedBlock]) -> Optional[DetectedBlock]:
+        rect = _rect_tuple(b)
+        scored = [(_overlap_fraction(rect, _rect_tuple(o)), o) for o in others if o.page == b.page]
+        overlap, other = max(scored, key=lambda s: s[0], default=(0.0, None))
+        return other if overlap >= _MIN_OVERLAP else None
+
+    matched = updated = 0
+    for field_ in fields:
+        text = best(field_, texts)
+        if text is None or best(text, fields) is not field_:
+            continue
+        matched += 1
+        if text.shadow is None or not text.shadow.enabled:
+            continue
+        current = field_.shadow
+        if current is not None and current.source == "manual":
+            continue
+        enabled = current.enabled if current is not None else True
+        field_.shadow = text.shadow.model_copy(update={"enabled": enabled}, deep=True)
+        updated += 1
+    log.info("shadow source: %d field(s) matched, %d shadow(s) set", matched, updated)
+    return matched, updated
 
 
 # ── review actions + cleanup bookkeeping ───────────────────────────────────

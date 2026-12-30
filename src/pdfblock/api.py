@@ -7,6 +7,7 @@ Run:  uvicorn pdfblock.api:app --port 8070 --reload
 from __future__ import annotations
 
 import datetime
+import logging
 import re
 import uuid
 
@@ -23,6 +24,8 @@ from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsse
 from .fonts import InvalidFont, normalize_font, validate_stored_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
 from .tasks import export_document, process_document, rebuild_substrate
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="PDF Block Builder API")
 app.add_middleware(
@@ -407,6 +410,66 @@ def register_clean_background(doc_id: str) -> dict:
     if not ok:
         raise HTTPException(422, f"clean background rejected: {reason}")
     return {"ok": True, "clean_background_key": doc.clean_background_key}
+
+
+# ── optional shadow source: the Illustrator file a PDF was made from ───────
+_SHADOW_SOURCE_SIZE_TOL_PT = 1.0
+
+
+class ShadowSourceReq(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+
+
+@app.post("/documents/{doc_id}/shadow-source")
+def create_shadow_source(doc_id: str, req: ShadowSourceReq) -> dict:
+    """Optional: begin an upload of the ``.ai`` file a PDF was made from. Once registered, its exact
+    shadow settings are copied onto the PDF's fields; its artwork is never used."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if doc.kind != "pdf":
+        raise HTTPException(422, "only a PDF document takes its shadows from an Illustrator file")
+    filename = _UNSAFE_FILENAME_CHARS.sub("_", req.filename).strip("._-")
+    if not filename.lower().endswith(".ai"):
+        raise HTTPException(422, "the shadow source must be an Illustrator (.ai) file")
+    doc.shadow_source_key = f"documents/{doc_id}/shadow_source/{filename}"
+    jobstore.save_document(doc)
+    return {"upload": {"method": "PUT", "url": storage.presigned_put(doc.shadow_source_key)}}
+
+
+@app.post("/documents/{doc_id}/shadow-source/registered")
+def register_shadow_source(doc_id: str) -> dict:
+    """Copy the uploaded ``.ai`` file's shadows onto the fields lying where its texts are
+    (:func:`shadows.copy_shadows`). Returns the document plus ``shadow_match``: fields ``matched`` and
+    shadows ``updated``. 422 when the file can't be read or its pages differ from the document's."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if not doc.shadow_source_key:
+        raise HTTPException(404, "no shadow source uploaded for this document")
+    if doc.status != "ready":
+        raise HTTPException(409, "document not analyzed yet")
+    try:
+        source_pdf = normalize_to_pdf("ai", storage.get_bytes(doc.shadow_source_key))
+        _, pages = processing.analyze(source_pdf)
+        source_blocks, _ = processing.detect_blocks(source_pdf)
+    except UnsupportedInput as e:
+        raise HTTPException(422, str(e)) from e
+    except Exception as e:
+        log.exception("shadow source of %s not readable", doc_id)
+        raise HTTPException(422, "the Illustrator file could not be read") from e
+    same_size = len(pages) == len(doc.pages) and all(
+        abs(a.width_pt - b.width_pt) <= _SHADOW_SOURCE_SIZE_TOL_PT
+        and abs(a.height_pt - b.height_pt) <= _SHADOW_SOURCE_SIZE_TOL_PT for a, b in zip(pages, doc.pages))
+    if not same_size:
+        raise HTTPException(422, "the Illustrator file's pages don't match this document's")
+    doc = jobstore.get_document(doc_id) or doc  # detection took a while: apply to the latest blocks
+    matched, updated = shadows.copy_shadows(doc.blocks, source_blocks)
+    if updated:
+        doc.variant_previews.pop("personalized", None)
+        doc.block_pdf_key = None
+        jobstore.save_document(doc)
+    return {**_document_view(doc), "shadow_match": {"matched": matched, "updated": updated}}
 
 
 # ── export ─────────────────────────────────────────────────────────────────

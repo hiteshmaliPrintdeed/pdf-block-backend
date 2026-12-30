@@ -26,8 +26,9 @@ REGION = (44.0, 76.0, 176.0, 112.0)    # the raster's box, top-left pt (x0, y0, 
 
 
 def page_pdf(content: bytes, xobjects: dict | None = None, private_parts: list | None = None,
-             numblock: int | None = None, part_numbers: list | None = None) -> bytes:
-    """A one-page PDF with Helvetica as /F1. ``private_parts`` become ``/AIPrivateData{n}`` streams
+             numblock: int | None = None, part_numbers: list | None = None,
+             part_key: str = "AIPrivateData") -> bytes:
+    """A one-page PDF with Helvetica as /F1. ``private_parts`` become ``/{part_key}{n}`` streams
     (numbered 1..N, or by ``part_numbers``) under ``/PieceInfo /Illustrator /Private``."""
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(PAGE_W, PAGE_H))
@@ -39,7 +40,7 @@ def page_pdf(content: bytes, xobjects: dict | None = None, private_parts: list |
     page.obj.Contents = pdf.make_stream(content)
     if private_parts is not None:
         numbers = part_numbers or list(range(1, len(private_parts) + 1))
-        private = Dictionary({f"/AIPrivateData{n}": pdf.make_stream(part)
+        private = Dictionary({f"/{part_key}{n}": pdf.make_stream(part)
                               for n, part in zip(numbers, private_parts)})
         if numblock is not None:
             private[Name.NumBlock] = numblock

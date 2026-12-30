@@ -183,6 +183,8 @@ class Document(BaseModel):
     normalized_key: Optional[str] = None  # the working PDF (ai/idml normalized to pdf)
     clean_background_key: Optional[str] = None  # optional text-free artwork (PDF); injected onto directly
     clean_background_ok: bool = False           # set once the clean background passed alignment validation
+    # optional Illustrator file this PDF was made from; its exact shadow settings were copied onto the fields
+    shadow_source_key: Optional[str] = None
     page_count: int = 0
     pages: list[PageBox] = Field(default_factory=list)
     blocks: list[DetectedBlock] = Field(default_factory=list)
