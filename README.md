@@ -1,6 +1,6 @@
 # pdfblock-backend
 
-Standalone Python backend for the PDF Block Builder. Ingests `.pdf` / `.ai` / `.idml`, auto-detects
+Standalone Python backend for the PDF Block Builder. Ingests `.pdf` / `.ai` / `.idml` (or an InDesign package `.zip`), auto-detects
 editable blocks, cleans placeholders, injects **OnPrintShop-compatible PDFlib Block** metadata,
 extracts/packages fonts, and renders previews — built graphx-shaped so it moves into
 `graphx_processing` with minimal rework.
@@ -50,7 +50,9 @@ src/pdfblock/
   config.py      env settings      storage.py   boto3 S3 + presigned     jobstore.py  Redis state
   contracts.py   pydantic boundary (DetectedBlock, Document, FontAsset, ExportJob)
   processing.py  analyze (page boxes) · detect_blocks · render_page_png   (pypdf + pypdfium2)
-  ingest.py      pdf/ai passthrough · idml→pdf (lxml+reportlab)
+  ingest.py      pdf/ai passthrough · idml→pdf
+  idml*.py       InDesign layout: styles, text, artwork, package .zip
+  fontlib.py     add fonts to the stored library
   blocks.py      mask_placeholders · inject_blocks (PDFlib) · extract_embedded_fonts  (pikepdf+fonttools)
   fonts.py       upload validate/normalize + metadata                     (fonttools)
   celery_app.py  tasks.py          api.py (FastAPI)
@@ -69,7 +71,10 @@ MinIO/Redis + API + worker round-trip needs the Docker daemon running.
   A block with no resolved font reports `no_font_file` (matches the UI).
 - **Placeholder cleanup** is a white mask in v1; true content-stream object removal is a later step.
 - **CFF/Type1 font extraction** (FontFile3/FontFile) skipped in v1 (TrueType FontFile2 supported).
-- **IDML** ingest is geometric-approximate (page size + text frames + stories).
+- **IDML** holds only links to its pictures and fonts. Upload InDesign's package folder as a `.zip`, or attach
+  the PDF exported from InDesign (`POST /documents/{id}/artwork-pdf`); that PDF then is the artwork. Without
+  either, export is refused while a linked picture is missing. EPS pictures can't be drawn (Ghostscript is
+  AGPL); gradients, effects, tables and text wrap get a warning. See `docs/DETECTION_IMPROVEMENTS.md`.
 
 ## Moving into graphx-backend
 `processing.py`/`render` extend `src/graphx_processing/pdf`; `blocks.*` become new modules there

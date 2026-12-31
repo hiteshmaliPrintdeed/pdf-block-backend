@@ -186,6 +186,11 @@ def _match_library(
     return cands[0] if cands else None
 
 
+def find_in_library(font_name: str, library: list[FontAsset]) -> Optional[FontAsset]:
+    """The library font for a BaseFont/PostScript name, by the same rules as :func:`resolve_requirements`."""
+    return _match_library(*font_identity(font_name), font_name, library)
+
+
 def resolve_requirements(
     doc: Document,
     pdf_bytes: bytes,

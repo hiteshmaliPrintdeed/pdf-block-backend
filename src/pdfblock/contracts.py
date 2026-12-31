@@ -139,6 +139,9 @@ class DetectedBlock(BaseModel):
     cleanup_confidence: float = 1.0        # 0..1 confidence the cleanup was clean (low ⇒ review)
     requires_review: bool = False          # the export could not clean this block safely on its own
     review_reasons: list[str] = Field(default_factory=list)  # human-readable reasons review is needed
+    # IDML only: the text line this field came from. It never changes, so the re-rendered background can
+    # leave the line out wherever the field was moved to.
+    source_ref: Optional[str] = None
     # Drop shadow drawn under this (text) block's customer text — detected from the artwork or set by
     # staff. None ⇒ no shadow. A medium-confidence detection is stored here with enabled=False.
     shadow: Optional[TextShadow] = None
@@ -185,6 +188,10 @@ class Document(BaseModel):
     clean_background_ok: bool = False           # set once the clean background passed alignment validation
     # optional Illustrator file this PDF was made from; its exact shadow settings were copied onto the fields
     shadow_source_key: Optional[str] = None
+    # IDML only: the PDF exported from InDesign, used as the artwork (from the package, or attached later)
+    artwork_pdf_key: Optional[str] = None
+    # IDML only: linked pictures nobody supplied. They would be missing in print, so they block the export.
+    missing_links: list[str] = Field(default_factory=list)
     page_count: int = 0
     pages: list[PageBox] = Field(default_factory=list)
     blocks: list[DetectedBlock] = Field(default_factory=list)

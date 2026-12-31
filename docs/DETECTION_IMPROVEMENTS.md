@@ -95,35 +95,35 @@ All 12 `.ai` files match the OPS block counts (10/11/9/9/10/9/9/9/10/9/9/9) and 
 Before/after page previews and regenerated `_block.pdf` for all 12 flattened cards are in
 `samples/compare/*_{before,after}.png` and `samples/out/*_block.pdf`.
 
-## 4b. IDML (InDesign) — native parsing (new)
+## 4b. IDML (InDesign) — native layout
 
-The old IDML path rendered every frame as fixed Helvetica 12 and re-detected the result (lossy, and
-the frame geometry parser never matched — IDML stores bounds in a `PathGeometry` polygon, not a
-`GeometricBounds` attribute, so it produced nothing). Replaced with **`src/pdfblock/idml.py`** that
-reads the InDesign XML directly:
+A PDF is a finished page; an IDML is the instructions for one, and it contains neither its pictures nor its
+fonts, only links to them. `src/pdfblock/idml.py` therefore lays the document out itself:
 
-- **Geometry** — each `TextFrame`'s `PathGeometry` anchor points transformed through the frame and
-  (inverse) page `ItemTransform` → an accurate page-space rectangle. Multi-page (front/back spreads)
-  handled in `designmap.xml` order.
-- **Text + style** — from the linked `Story`: text, `AppliedFont` (real font name), `PointSize`,
-  paragraph `Justification` → alignment.
-- **Colour** — swatches from `Resources/Graphic.xml` resolved to RGB, including **CMYK→RGB** and
-  **CIELAB→RGB** (PANTONE spot colours), with the spot name preserved.
-- One text frame → one block, confidence 0.95. A faithful multi-page preview PDF (`render_pdf`) is
-  produced only for preview + as the OPS injection substrate; blocks come from the XML, not the PDF.
+- **Styles** (`idmlxml.py`, `idmltext.py`) — each value comes from the text run, then its character style, then
+  the paragraph, then its paragraph style, following `BasedOn`. All Caps, tints and spot colours included.
+- **Text position** (`idmltext.flow`) — InDesign's rules: first baseline = frame top + inset + font ascent,
+  then leading, paragraph spacing and the baseline grid. Without the font the ascent is an estimate; a warning
+  says so, and fields nobody moved are placed exactly once the font is uploaded.
+- **Fields** — one per text line, like PDF/AI. A paragraph that wraps is one field and needs review.
+- **Artwork** (`idmldraw.py`) — shapes, groups, master items, clipped pictures, bleed. CMYK stays CMYK, a spot
+  colour stays a Separation plate, and text is drawn as outlines. Fields are left out by `source_ref`, so a
+  moved field leaves no old text behind.
+- **Pictures and fonts** (`idmlpackage.py`) — taken from InDesign's package folder uploaded as a `.zip`.
+- **Exported PDF** (`tasks.check_artwork_pdf`) — when the package has one, or one is attached, and it matches
+  (page count, trim size, most text lines), it is the artwork, and the IDML's exact styles are copied onto its
+  fields.
 
-Results on the 3 supplied templates (verified live through the API + worker):
+Export is refused while a linked picture is missing. EPS can't be drawn (Ghostscript is AGPL); it comes with
+the exported PDF. Gradients, effects, tables, text wrap and text on a path only get a warning.
 
-| Template | Pages | Blocks | Fonts | Colours |
-|---|---|---|---|---|
-| JMA BZCard | 2 | 3 | Avenir Next, Avenir Next LT Pro | PANTONE 321 C (teal), RGB |
-| JMFE 100 BZCard | 2 | 4 | Avenir Next | PANTONE 447 C, 321 C |
-| SET BZCard | 2 | 3 | Toyota Type | Black, Paper |
+| Template | Pages | Fields | Linked pictures |
+|---|---|---|---|
+| JMA BZCard | 2 | 7 | 1 |
+| JMFE 100 BZCard | 2 | 8 | 6 |
+| SET BZCard | 2 | 6 | 1 |
 
-Fonts, point sizes, alignment, per-field colour and rectangles are all accurate; OPS blocks inject
-and round-trip (3/3/4). PDF and `.ai` detection are unchanged by this work. Limitation: the preview
-maps fonts to a core family by weight (real font name is kept on the block, not embedded); spot
-colours are approximated to RGB (consistent with the OPS reference, which also uses DeviceRGB).
+On the SET card, baselines are within 0.01 pt and shapes within 0.01 pt of the PDF exported from InDesign.
 
 ## 5. Outlined / rasterized text — OCR fallback (implemented)
 

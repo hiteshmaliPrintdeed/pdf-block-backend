@@ -17,13 +17,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from typing import Optional
 
-from . import blank, classify, fontresolve, jobstore, processing, storage
+from . import blank, classify, fontlib, fontresolve, idmlpackage, jobstore, processing, storage
 from . import shadows
 from .config import get_settings
 from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview, Rect
-from .fonts import InvalidFont, normalize_font, validate_stored_font
+from .fonts import InvalidFont, validate_stored_font
 from .ingest import UnsupportedInput, detect_kind, normalize_to_pdf
-from .tasks import export_document, process_document, rebuild_substrate
+from .tasks import (artwork_pdf_key, check_artwork_pdf, export_document, idml_layout, missing_link_blocks,
+                    process_document, rebuild_substrate, refresh_idml_positions)
 
 log = logging.getLogger(__name__)
 
@@ -248,6 +249,8 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
         # dropped it, so moving/resizing rect never shifts where the original placeholder is removed.
         if b.origin_rect is None and b.id in prior:
             b.origin_rect = prior[b.id].origin_rect or prior[b.id].rect
+        if b.id in prior:
+            b.source_ref = prior[b.id].source_ref
         _keep_shadow_fields(b, prior.get(b.id))
         if _is_confirmed_shadow_layer(b):
             # an absorbed shadow layer belongs to its field's artwork, not to the canvas: it never
@@ -472,6 +475,53 @@ def register_shadow_source(doc_id: str) -> dict:
     return {**_document_view(doc), "shadow_match": {"matched": matched, "updated": updated}}
 
 
+# ── optional artwork: the PDF exported from InDesign for an IDML ────────────
+def _artwork_upload_key(doc_id: str) -> str:
+    return f"documents/{doc_id}/artwork/upload.pdf"
+
+
+def _idml_document(doc_id: str) -> Document:
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if doc.kind != "idml":
+        raise HTTPException(422, "only an IDML document takes its artwork from a PDF")
+    if doc.status not in ("ready", "failed"):
+        raise HTTPException(409, "document not analyzed yet")
+    return doc
+
+
+@app.post("/documents/{doc_id}/artwork-pdf")
+def create_artwork_pdf(doc_id: str) -> dict:
+    """Optional: begin an upload of the PDF exported from InDesign. An IDML only links to its pictures;
+    the PDF contains them."""
+    _idml_document(doc_id)
+    return {"upload": {"method": "PUT", "url": storage.presigned_put(_artwork_upload_key(doc_id))}}
+
+
+@app.post("/documents/{doc_id}/artwork-pdf/registered")
+def register_artwork_pdf(doc_id: str) -> dict:
+    """Use the uploaded PDF as the artwork and detect the fields again (edits are replaced). 422 with the
+    reason when the PDF is not this document's; the document is then left as it was."""
+    doc = _idml_document(doc_id)
+    key = _artwork_upload_key(doc_id)
+    if not storage.exists(key):
+        raise HTTPException(404, "no PDF uploaded for this document")
+    try:
+        layout = idml_layout(idmlpackage.read_upload(storage.get_bytes(doc.input_key)))
+    except ValueError as e:     # InvalidPackage / InvalidIdml carry a message for the user
+        raise HTTPException(422, str(e)) from e
+    reason, _pdf, _pages, _blocks = check_artwork_pdf(layout, storage.get_bytes(key))
+    if reason is not None:
+        raise HTTPException(422, f"PDF not used: {reason}")
+    doc.artwork_pdf_key = artwork_pdf_key(doc_id)
+    storage.put_bytes(doc.artwork_pdf_key, storage.get_bytes(key), "application/pdf")
+    doc.status = "uploaded"
+    jobstore.save_document(doc)
+    process_document.delay(doc_id)
+    return _document_view(doc)
+
+
 # ── export ─────────────────────────────────────────────────────────────────
 @app.post("/documents/{doc_id}/export")
 def start_export(doc_id: str) -> dict:
@@ -496,9 +546,10 @@ def start_export(doc_id: str) -> dict:
         for r in doc.font_requirements
         if r.status != "satisfied"
     ]
+    pre_blocked += [b.model_dump() for b in missing_link_blocks(doc)]
     if pre_blocked:
         raise HTTPException(409, detail={
-            "error": f"{len(pre_blocked)} block(s) need review before export",
+            "error": f"{len(pre_blocked)} item(s) must be fixed before export",
             "blocked": pre_blocked,
         })
     job = ExportJob(id=uuid.uuid4().hex[:12], document_id=doc_id)
@@ -536,25 +587,10 @@ def register_font(font_id: str) -> FontAsset:
     upload_key = jobstore._r().get(f"fontupload:{font_id}")  # noqa: SLF001
     if not upload_key:
         raise HTTPException(404, "no pending upload for this font id")
-    raw = storage.get_bytes(upload_key)
     try:
-        ttf, meta = normalize_font(raw)
+        return fontlib.add_font(storage.get_bytes(upload_key), font_id)
     except InvalidFont as e:
         raise HTTPException(422, str(e)) from e
-    # Integrity-validate the normalized bytes before it joins the library; reject a broken upload.
-    ok, reasons = validate_stored_font(ttf)
-    if not ok:
-        raise HTTPException(422, f"font failed validation: {'; '.join(reasons)}")
-    key = f"fonts/library/{font_id}.{meta.ext}"
-    storage.put_bytes(key, ttf, "font/ttf")
-    font = FontAsset(
-        id=font_id, family=meta.family, style=meta.style, postscript_name=meta.postscript_name,
-        key=key, source="upload", glyph_count=meta.glyph_count, units_per_em=meta.units_per_em,
-        valid=True, validation_reasons=[],
-        validated_at=datetime.datetime.now(datetime.UTC).isoformat(),
-    )
-    jobstore.save_font(font)
-    return font
 
 
 @app.get("/fonts")
@@ -603,7 +639,18 @@ def _resolve_doc_fonts(doc: Document) -> None:
         doc, pdf_bytes, jobstore.list_fonts(), lambda fa: storage.get_bytes(fa.key)
     )
     doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
+    refreshed = False
+    try:
+        refreshed = refresh_idml_positions(doc)
+    except Exception:  # noqa: BLE001  (positions stay approximate, and the warning says so)
+        log.exception("could not refresh the text positions of %s", doc.id)
+    if refreshed:        # text that stays in the artwork is drawn with the new font too
+        doc.block_pdf_key = None
+        doc.substrate_key = None
+        doc.variant_previews = {}
     jobstore.save_document(doc)
+    if refreshed:
+        rebuild_substrate.delay(doc.id)
 
 
 @app.get("/documents/{doc_id}/fonts")

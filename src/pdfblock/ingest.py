@@ -3,22 +3,22 @@
 - PDF: used as-is.
 - AI: Illustrator files saved "PDF Compatible" ARE PDFs (``%PDF`` header) — used as-is. A native /
   legacy .ai stream is rejected with a clear error (illustrator-exporter is a later option).
-- IDML: a zip of XML (IDML). We read page geometry + text frames + stories and draw an approximate
-  PDF with reportlab so the detector/preview have real geometry to work with.
+- IDML: a zip of XML, or InDesign's package folder zipped. It is laid out and drawn by ``idml.py``; the
+  worker prefers the PDF exported from InDesign as the artwork when it has one (``tasks.py``).
 """
 
 from __future__ import annotations
 
 from typing import Literal
 
-from . import idml
+from . import idml, idmlpackage
 
 Kind = Literal["pdf", "ai", "idml"]
 
 
 def detect_kind(filename: str, data: bytes) -> Kind:
     name = filename.lower()
-    if name.endswith(".idml") or (data[:2] == b"PK" and b"designmap.xml" in data[:4000]):
+    if name.endswith((".idml", ".zip")) or (data[:2] == b"PK" and b"designmap.xml" in data[:4000]):
         return "idml"
     if name.endswith(".ai"):
         return "ai"
@@ -38,8 +38,5 @@ def normalize_to_pdf(kind: Kind, data: bytes) -> bytes:
             )
         return data
     if kind == "idml":
-        # IDML is parsed natively (see ``idml.py``); this renders only the faithful preview PDF that
-        # the pipeline previews and injects OPS blocks into. The blocks themselves come from
-        # ``idml.detect_blocks`` on the original IDML bytes, not from re-detecting this PDF.
-        return idml.render_pdf(data)
+        return idml.render_pdf(idml.read_layout(idmlpackage.read_upload(data).idml), markers=True)
     raise UnsupportedInput(f"Unknown kind {kind}")

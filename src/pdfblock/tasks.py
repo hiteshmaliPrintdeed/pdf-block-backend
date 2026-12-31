@@ -11,12 +11,89 @@ import logging
 import zipfile
 
 from . import blocks as blocks_mod
-from . import classify, clipfix, fontresolve, idml, ingest, jobstore, processing, shadows, storage
+from . import (classify, clipfix, fontlib, fontresolve, idml, idmlpackage, ingest, jobstore, processing,
+               shadows, storage)
 from .celery_app import app
 from .contracts import BlockedBlock, PagePreview
 from .config import get_settings
 
 log = logging.getLogger(__name__)
+
+# prefix of the warning naming a font that text staying in an IDML's artwork needs; it stops the export
+FIXED_TEXT_FONT = "font missing for fixed text: "
+
+
+def idml_layout(package: idmlpackage.Package) -> idml.Layout:
+    """Lay out an InDesign upload with its own pictures and the library's fonts."""
+    return idml.read_layout(package.idml, idml.Assets(links=package.links, font=fontlib.lookup))
+
+
+def check_artwork_pdf(layout: idml.Layout, pdf: bytes):
+    """Try a PDF exported from InDesign as the artwork. Returns (reason it can't be used or None,
+    cleaned-up PDF, its pages, its fields with the IDML's exact styles)."""
+    try:
+        pdf_bytes, _ = clipfix.drop_invisible_paints(ingest.normalize_to_pdf("pdf", pdf))
+        _, pages = processing.analyze(pdf_bytes)
+        blocks, _ = processing.detect_blocks(pdf_bytes)
+    except Exception:  # noqa: BLE001  (pikepdf/pypdf/pdfium raise many types on a broken file)
+        log.warning("artwork PDF not readable", exc_info=True)
+        return "the PDF could not be read", b"", [], []
+    reason = idml.match_pdf(layout, blocks, pages)
+    if reason is None:
+        idml.apply_to_pdf_blocks(layout, blocks, pages)
+    return reason, pdf_bytes, pages, blocks
+
+
+def refresh_idml_positions(doc) -> bool:
+    """Place an IDML's text exactly once a font that was missing has arrived. Returns whether one did."""
+    if doc.kind != "idml" or doc.artwork_pdf_key or not any(w.startswith(idml.APPROXIMATE) for w in doc.warnings):
+        return False
+    layout = idml_layout(idmlpackage.read_upload(storage.get_bytes(doc.input_key)))
+    _blocks, now = idml.detect_blocks(layout)
+    warnings = [w for w in doc.warnings if not w.startswith(idml.APPROXIMATE) or w in now]
+    if warnings == doc.warnings:
+        return False
+    idml.reposition(layout, doc.blocks)
+    doc.warnings = warnings
+    return True
+
+
+def artwork_pdf_key(doc_id: str) -> str:
+    return f"documents/{doc_id}/artwork/artwork.pdf"
+
+
+def _ingest_idml(doc, raw: bytes) -> bytes:
+    """Set an InDesign document's fields, warnings and artwork; returns the PDF everything is drawn on."""
+    package = idmlpackage.read_upload(raw)
+    warnings = fontlib.add_missing(package.fonts)
+    layout = idml_layout(package)
+    candidates = ([("the attached PDF", storage.get_bytes(doc.artwork_pdf_key))] if doc.artwork_pdf_key
+                  else package.pdfs)
+    for name, pdf in candidates:
+        reason, pdf_bytes, _pages, blocks = check_artwork_pdf(layout, pdf)
+        if reason is None:
+            # the PDF is the finished artwork, so what the IDML alone can't show no longer matters
+            doc.artwork_pdf_key = artwork_pdf_key(doc.id)
+            storage.put_bytes(doc.artwork_pdf_key, pdf_bytes, "application/pdf")
+            doc.missing_links = []
+            doc.blocks, doc.warnings = blocks, warnings
+            return pdf_bytes
+        warnings.append(f"{name} was not used as the artwork: {reason}")
+    doc.artwork_pdf_key = None
+    doc.missing_links = layout.missing_links
+    doc.blocks, layout_warnings = idml.detect_blocks(layout)
+    doc.warnings = warnings + layout_warnings
+    return idml.render_pdf(layout, markers=True)
+
+
+def missing_link_blocks(doc) -> list[BlockedBlock]:
+    """The linked pictures nobody supplied, as reasons not to export (the card would print without them)."""
+    if doc.clean_background_key and doc.clean_background_ok:
+        return []     # the supplied background replaces the drawn one, pictures included
+    return [BlockedBlock(block_id=f"link:{name}", name=name,
+                         reasons=["missing picture", "attach the PDF exported from InDesign, or upload the "
+                                  "package .zip"])
+            for name in doc.missing_links]
 
 
 def _build_substrate(doc, cfg) -> tuple[bytes, list[str]]:
@@ -39,11 +116,19 @@ def _build_substrate(doc, cfg) -> tuple[bytes, list[str]]:
         substrate = storage.get_bytes(doc.clean_background_key)
         for b in exported:
             b.cleanup = "clean_bg"
-    elif doc.kind == "idml":
-        # 3) IDML → re-render the background with the editable frames omitted (nothing to mask).
-        raw = storage.get_bytes(doc.input_key)
-        exclude = {idml._frame_key(b.page, b.rect.x, b.rect.y) for b in exported}  # noqa: SLF001
-        substrate = idml.render_pdf(raw, exclude=exclude)
+    elif doc.kind == "idml" and not doc.artwork_pdf_key:
+        # 3) IDML → re-render the background without the editable lines (nothing to mask). They are found
+        # by source_ref: a moved field must not leave its old text behind.
+        layout = idml_layout(idmlpackage.read_upload(storage.get_bytes(doc.input_key)))
+        # Detected fields (confidence below 1; one added by hand has 1) without a source_ref come from
+        # before it existed: their old text could not be left out.
+        if any(b.kind == "text" and b.confidence < 1 and not b.source_ref for b in exported) or \
+                [round(p.width, 1) for p in layout.pages] != [round(p.width_pt, 1) for p in doc.pages]:
+            raise RuntimeError("this IDML was imported by an older version; upload it again")
+        exclude = {b.source_ref for b in exported if b.source_ref}
+        # the "missing picture" boxes are for the editor; an export is refused while any is missing
+        substrate = idml.render_pdf(layout, exclude=exclude, markers=bool(doc.missing_links))
+        warnings = [f"{FIXED_TEXT_FONT}{f}" for f in idml.fonts_missing_for_fixed_text(layout, exclude)]
         for b in exported:
             b.cleanup = "clean_bg"
     else:
@@ -86,8 +171,10 @@ def process_document(doc_id: str) -> None:
         doc.status = "ingesting"
         jobstore.save_document(doc)
         raw = storage.get_bytes(doc.input_key)
-        pdf_bytes = ingest.normalize_to_pdf(doc.kind, raw)
-        if doc.kind in ("pdf", "ai"):
+        if doc.kind == "idml":
+            pdf_bytes = _ingest_idml(doc, raw)
+        else:
+            pdf_bytes = ingest.normalize_to_pdf(doc.kind, raw)
             # paint under a provably empty clip is invisible, but pdfium paints it anyway (it can cover
             # a logo); removing it keeps previews, OCR, cleanup and the export faithful to the file
             pdf_bytes, _ = clipfix.drop_invisible_paints(pdf_bytes)
@@ -100,11 +187,7 @@ def process_document(doc_id: str) -> None:
         doc.page_count = page_count
         doc.pages = pages
         cfg = get_settings()
-        if doc.kind == "idml":
-            # IDML blocks come straight from the InDesign XML (accurate font/size/colour/rect),
-            # not from re-detecting the rendered preview PDF.
-            doc.blocks, doc.warnings = idml.detect_blocks(raw)
-        else:
+        if doc.kind != "idml":     # an IDML's fields were set while reading it
             doc.blocks, doc.warnings = processing.detect_blocks(
                 pdf_bytes,
                 enable_ocr=cfg.ocr_enabled,
@@ -199,10 +282,16 @@ def export_document(export_id: str) -> None:
             for r in doc.font_requirements
             if r.status != "satisfied"
         ]
+        blocking += missing_link_blocks(doc)
+        blocking += [
+            BlockedBlock(block_id=f"font:{w[len(FIXED_TEXT_FONT):]}", name=w[len(FIXED_TEXT_FONT):],
+                         reasons=["missing font", "needed by text that is not a field"])
+            for w in cleanup_warnings if w.startswith(FIXED_TEXT_FONT)
+        ]
         if blocking:
             job.status = "blocked"
             job.blocked = blocking
-            job.error = (f"export blocked: {len(blocking)} block(s) need review before export "
+            job.error = (f"export blocked: {len(blocking)} item(s) must be fixed before export "
                          f"({', '.join(b.name for b in blocking[:8])})")
             jobstore.save_export(job)
             log.warning("export %s blocked by %d unresolved block(s)", export_id, len(blocking))
