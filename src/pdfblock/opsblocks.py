@@ -2,7 +2,7 @@
 
 OnPrintShop exports carry their editable field definitions under each page's
 ``/PieceInfo /PDFlib /Private /Blocks`` dictionary (one entry per field: ``/Type /Block``,
-``/Subtype /Text``, ``/Rect``, ``/Name``, ``/fontname``, ``/fontsize``, ``/fillcolor``,
+``/Subtype /Text`` or ``/Image``, ``/Rect``, ``/Name``, ``/fontname``, ``/fontsize``, ``/fillcolor``,
 ``/fitmethod``, optionally ``/position`` and the Composite ``/shadow``). When a PDF already carries these, they are the
 authoritative editable set and must be used verbatim instead of re-deriving fields heuristically.
 
@@ -196,7 +196,7 @@ def _iter_block_dict(page_obj):
 
 
 def has_pdflib_blocks(pdf_bytes: bytes) -> set[int]:
-    """Return the set of 0-based page indices that carry authoritative PDFlib text blocks.
+    """Return the set of 0-based page indices that carry PDFlib text or image blocks.
 
     Cheap probe used to decide, per page, whether to prefer embedded blocks over heuristic detection.
     """
@@ -211,7 +211,7 @@ def has_pdflib_blocks(pdf_bytes: bytes) -> set[int]:
             try:
                 for _key, bdict in _iter_block_dict(page.obj):
                     try:
-                        if str(bdict.get(Name.Subtype)) == "/Text":
+                        if str(bdict.get(Name.Subtype)) in ("/Text", "/Image"):
                             pages_with_blocks.add(pidx)
                             break
                     except Exception:
@@ -225,12 +225,12 @@ def has_pdflib_blocks(pdf_bytes: bytes) -> set[int]:
 
 
 def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[DetectedBlock]:
-    """Read every page's embedded PDFlib text blocks into authoritative editable
+    """Read every page's embedded PDFlib text and image blocks into authoritative editable
     :class:`DetectedBlock`\\ s.
 
-    Each block becomes an editable ``dynamic_text`` field (``exported=True``, ``source="vector"``,
-    ``editable=True``, ``protected=False``) with a deterministic id. Malformed or image-only block
-    dicts are skipped (logged). Coordinate conversion goes through :func:`pdf_rect_to_editor_rect`.
+    Each block becomes an editable ``dynamic_text`` / ``dynamic_image`` field (``exported=True``,
+    ``source="vector"``, ``editable=True``, ``protected=False``) with a deterministic id. Malformed or
+    other block dicts are skipped (logged). Coordinate conversion goes through :func:`pdf_rect_to_editor_rect`.
     """
     out: list[DetectedBlock] = []
     try:
@@ -248,9 +248,8 @@ def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[Dete
             for key, bdict in _iter_block_dict(page.obj):
                 try:
                     subtype = str(bdict.get(Name.Subtype))
-                    if subtype != "/Text":
-                        # image-only / unsupported block dict — skip (out of scope for editable text)
-                        log.debug("skip non-text PDFlib block %r (subtype %s) on page %d",
+                    if subtype not in ("/Text", "/Image"):
+                        log.debug("skip unsupported PDFlib block %r (subtype %s) on page %d",
                                   key, subtype, pidx)
                         continue
                     rect_array = bdict.get(Name.Rect)
@@ -272,11 +271,12 @@ def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[Dete
                     occ = occurrences.get(name, 0)
                     occurrences[name] = occ + 1
                     block_id = _stable_block_id(pidx, name, rect, occ)
+                    role = "dynamic_text" if subtype == "/Text" else "dynamic_image"
 
                     out.append(DetectedBlock(
                         id=block_id,
                         name=name,
-                        kind="text",
+                        kind="text" if subtype == "/Text" else "image",
                         page=pidx,
                         rect=rect,
                         origin_rect=rect,
@@ -288,8 +288,8 @@ def read_pdflib_blocks(pdf_bytes: bytes, page_boxes: list[PageBox]) -> list[Dete
                         exported=True,
                         confidence=_CONF_EMBEDDED,
                         source="vector",
-                        content_role="dynamic_text",
-                        detected_role="dynamic_text",
+                        content_role=role,  # type: ignore[arg-type]
+                        detected_role=role,  # type: ignore[arg-type]
                         role_confidence=_CONF_EMBEDDED,
                         editable=True,
                         protected=False,

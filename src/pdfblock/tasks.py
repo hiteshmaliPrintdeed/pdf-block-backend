@@ -34,7 +34,8 @@ def check_artwork_pdf(layout: idml.Layout, pdf: bytes):
     try:
         pdf_bytes, _ = clipfix.drop_invisible_paints(ingest.normalize_to_pdf("pdf", pdf))
         _, pages = processing.analyze(pdf_bytes)
-        blocks, _ = processing.detect_blocks(pdf_bytes)
+        # whole lines, as the IDML has them
+        blocks, _ = processing.detect_blocks(pdf_bytes, fontlib.widths, split_details=False)
     except Exception:  # noqa: BLE001  (pikepdf/pypdf/pdfium raise many types on a broken file)
         log.warning("artwork PDF not readable", exc_info=True)
         return "the PDF could not be read", b"", [], []
@@ -110,6 +111,7 @@ def _build_substrate(doc, cfg) -> tuple[bytes, list[str]]:
     pdf_bytes = storage.get_bytes(doc.normalized_key)
     exported = [b for b in doc.blocks if b.exported]
     warnings: list[str] = []
+    blocks_mod.clear_cleanup_review(doc.blocks)     # each cleanup decides afresh what needs a review
     # Cleanup ladder — best-quality first:
     if doc.clean_background_key and doc.clean_background_ok:
         # 1) a validated clean-background artwork was supplied → inject directly, no masking.
@@ -146,6 +148,28 @@ def _build_substrate(doc, cfg) -> tuple[bytes, list[str]]:
     return substrate, warnings
 
 
+_CLEANUP_FIELDS = ("text_class", "cleanup", "cleanup_confidence", "requires_review", "review_reasons", "issues")
+
+
+def _save_cleanup(doc) -> None:
+    """Store what a cleanup found on the latest version of the document: staff may have edited it while the
+    cleanup ran. When they switched fields on or off, this result is out of date (the edit started another
+    cleanup) and is dropped."""
+    def switches(d) -> set:
+        return {(b.id, b.exported, b.protected) for b in d.blocks if b.exported or b.protected}
+
+    latest = jobstore.get_document(doc.id)
+    if latest is None or switches(latest) != switches(doc):
+        return
+    cleaned = {b.id: b for b in doc.blocks}
+    for b in latest.blocks:
+        for name in _CLEANUP_FIELDS if b.id in cleaned else ():
+            setattr(b, name, getattr(cleaned[b.id], name))
+    latest.substrate_key, latest.block_pdf_key = doc.substrate_key, doc.block_pdf_key
+    latest.variant_previews = doc.variant_previews
+    jobstore.save_document(latest)
+
+
 @app.task(name="pdfblock.rebuild_substrate", queue="render")
 def rebuild_substrate(doc_id: str) -> None:
     """Rebuild the cleaned substrate after an edit that changed the exported/protected set (the editor
@@ -155,7 +179,7 @@ def rebuild_substrate(doc_id: str) -> None:
         return
     try:
         _build_substrate(doc, get_settings())
-        jobstore.save_document(doc)
+        _save_cleanup(doc)
         log.info("rebuilt substrate for %s", doc_id)
     except Exception:  # noqa: BLE001
         log.exception("rebuild_substrate failed for %s", doc_id)
@@ -176,7 +200,7 @@ def process_document(doc_id: str) -> None:
         else:
             pdf_bytes = ingest.normalize_to_pdf(doc.kind, raw)
             # paint under a provably empty clip is invisible, but pdfium paints it anyway (it can cover
-            # a logo); removing it keeps previews, OCR, cleanup and the export faithful to the file
+            # a logo); removing it keeps previews, cleanup and the export faithful to the file
             pdf_bytes, _ = clipfix.drop_invisible_paints(pdf_bytes)
         doc.normalized_key = f"documents/{doc_id}/normalized.pdf"
         storage.put_bytes(doc.normalized_key, pdf_bytes, "application/pdf")
@@ -186,14 +210,10 @@ def process_document(doc_id: str) -> None:
         page_count, pages = processing.analyze(pdf_bytes)
         doc.page_count = page_count
         doc.pages = pages
+        doc.picture_pages = processing.picture_pages(pdf_bytes)
         cfg = get_settings()
         if doc.kind != "idml":     # an IDML's fields were set while reading it
-            doc.blocks, doc.warnings = processing.detect_blocks(
-                pdf_bytes,
-                enable_ocr=cfg.ocr_enabled,
-                ocr_dpi=cfg.ocr_dpi,
-                ocr_min_conf=cfg.ocr_min_confidence,
-            )
+            doc.blocks, doc.warnings = processing.detect_blocks(pdf_bytes, fontlib.widths)
 
         # Seed protected regions from the classified roles (logos/brands/uncertain), so cleanup never
         # removes or inpaints that artwork. Rebuilt from the current roles; the original is never mutated.

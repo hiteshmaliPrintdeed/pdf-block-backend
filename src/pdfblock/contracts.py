@@ -124,6 +124,9 @@ class DetectedBlock(BaseModel):
     # OPS placement + customer text use ``rect``. Moving/resizing a block in the UI changes ``rect`` only,
     # so it never shifts where the original placeholder is removed. None ⇒ not yet set (treat as == rect).
     origin_rect: Optional[Rect] = None
+    # Where the rest of the field's text was printed, when the artwork broke one e-mail or web address
+    # across two lines. Cleanup removes it together with the text at origin_rect.
+    extra_origin_rects: list[Rect] = Field(default_factory=list)
     text_class: Optional[TextClass] = None  # structural class decided by analysis.classify_block
     # Print purpose decided by classify.py (orthogonal to text_class). Drives editability/protection.
     content_role: Optional[ContentRole] = None
@@ -165,6 +168,7 @@ class FontRequirement(BaseModel):
     status: Literal["satisfied", "missing", "invalid"] = "missing"
     source: Literal["embedded_full", "library", "uploaded", "none"] = "none"
     font_id: Optional[str] = None
+    assigned: bool = False      # staff chose ``font_id``; resolving again keeps that choice
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -194,6 +198,8 @@ class Document(BaseModel):
     missing_links: list[str] = Field(default_factory=list)
     page_count: int = 0
     pages: list[PageBox] = Field(default_factory=list)
+    # pages with a picture on them, whose text can be read on request (None: from before this was recorded)
+    picture_pages: Optional[list[int]] = None
     blocks: list[DetectedBlock] = Field(default_factory=list)
     previews: list[PagePreview] = Field(default_factory=list)
     # Extra render variants for the staff before/after comparison view, keyed by variant name

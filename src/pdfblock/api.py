@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from typing import Optional
 
-from . import blank, classify, fontlib, fontresolve, idmlpackage, jobstore, processing, storage
+from . import blank, classify, fontlib, fontresolve, idmlpackage, jobstore, ocr, processing, storage
 from . import shadows
 from .config import get_settings
 from .contracts import ContentRole, DetectedBlock, Document, ExportJob, FontAsset, PagePreview, Rect
@@ -251,6 +251,7 @@ def save_blocks(doc_id: str, req: SaveBlocksReq) -> dict:
             b.origin_rect = prior[b.id].origin_rect or prior[b.id].rect
         if b.id in prior:
             b.source_ref = prior[b.id].source_ref
+            b.extra_origin_rects = prior[b.id].extra_origin_rects
         _keep_shadow_fields(b, prior.get(b.id))
         if _is_confirmed_shadow_layer(b):
             # an absorbed shadow layer belongs to its field's artwork, not to the canvas: it never
@@ -295,7 +296,8 @@ def _apply_role(b: DetectedBlock, role: str, editable: Optional[bool], protected
     b.content_role = role
     b.editable = de if editable is None else editable
     b.protected = dp if protected is None else protected
-    b.exported = b.editable
+    # back to what was detected: a picture found in the artwork starts switched off
+    b.exported = b.editable and (overridden or classify.DETECTED_PICTURE not in b.issues)
     b.role_overridden = overridden
     b.role_confidence = 1.0 if overridden else b.role_confidence
     # a resolved override clears the review flag it carried; an explicit manual_review keeps it
@@ -455,7 +457,7 @@ def register_shadow_source(doc_id: str) -> dict:
     try:
         source_pdf = normalize_to_pdf("ai", storage.get_bytes(doc.shadow_source_key))
         _, pages = processing.analyze(source_pdf)
-        source_blocks, _ = processing.detect_blocks(source_pdf)
+        source_blocks, _ = processing.detect_blocks(source_pdf, fontlib.widths)
     except UnsupportedInput as e:
         raise HTTPException(422, str(e)) from e
     except Exception as e:
@@ -698,8 +700,16 @@ def assign_document_font(doc_id: str, req_key: str, req: AssignFontReq) -> dict:
         doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
         jobstore.save_document(doc)
         return _document_view(doc)
+    if requirement.key == fontresolve.NO_FONT_KEY:     # these fields had no font at all: now they have one
+        for b in doc.blocks:
+            if b.id in requirement.block_ids:
+                b.font = font.postscript_name or f"{font.family}-{font.style}"
+        doc.block_pdf_key = None
+        _resolve_doc_fonts(doc)
+        return _document_view(doc)
     ok, reasons = validate_stored_font(data, requirement.required_chars)
     requirement.font_id = font.id
+    requirement.assigned = True
     requirement.source = "uploaded" if font.source == "upload" else "library"
     if ok:
         requirement.status = "satisfied"
@@ -710,6 +720,31 @@ def assign_document_font(doc_id: str, req_key: str, req: AssignFontReq) -> dict:
     doc.fonts_ready = all(r.status == "satisfied" for r in doc.font_requirements)
     jobstore.save_document(doc)
     return _document_view(doc)
+
+
+# ── text inside pictures ─────────────────────────────────────────────────────
+@app.post("/documents/{doc_id}/find-text")
+def find_text(doc_id: str) -> dict:
+    """Read the text inside the document's pictures and add it as fields, none of them exported; existing
+    fields are left as they are. Returns the document plus ``text_found``: how many were added."""
+    doc = jobstore.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(404, "document not found")
+    if doc.status != "ready" or not doc.normalized_key:
+        raise HTTPException(409, "document not analyzed yet")
+    if doc.kind == "idml":
+        raise HTTPException(422, "an InDesign document's text is read from the file itself")
+    if not ocr.available():
+        raise HTTPException(503, "text recognition is not installed on the server")
+    cfg = get_settings()
+    found = processing.find_picture_text(storage.get_bytes(doc.normalized_key), doc.blocks, cfg.ocr_dpi,
+                                         cfg.ocr_min_confidence)
+    doc = jobstore.get_document(doc_id) or doc      # reading took a while: add to the latest fields
+    if found:
+        doc.blocks += found
+        doc.protected_regions = classify.protected_regions_for(doc.blocks)
+        jobstore.save_document(doc)
+    return {**_document_view(doc), "text_found": len(found)}
 
 
 # ── possible-shadow review (Track B) ─────────────────────────────────────────

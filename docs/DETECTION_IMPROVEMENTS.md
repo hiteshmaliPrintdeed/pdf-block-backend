@@ -127,6 +127,11 @@ On the SET card, baselines are within 0.01 pt and shapes within 0.01 pt of the P
 
 ## 5. Outlined / rasterized text — OCR fallback (implemented)
 
+> **Changed since:** OCR no longer runs during detection (it turned logos into text fields), and
+> `OCR_ENABLED` is gone. `POST /documents/{id}/find-text` ("Find text in picture" in the builder) runs it on
+> request (`processing.find_picture_text`); what it finds is added switched off. Likewise a picture is
+> listed but not exported until staff switch it on. The rest of this section describes the first version.
+
 6 of 12 flattened cards have most fields rasterized into the background image; their **text content**
 is recoverable only by OCR. Engine chosen: **RapidOCR** (`rapidocr-onnxruntime`, Apache-2.0,
 pip-only, CPU/onnxruntime — no native binary, GraphX-compatible). Tesseract was rejected (needs a

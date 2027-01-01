@@ -26,7 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff>=0.7"]
-# OCR fallback for text rasterized into artwork (runs only on flagged pages; off unless OCR_ENABLED).
+# OCR: reads text that is part of a picture, only when staff press "Find text in picture".
 # pip-only, Apache-2.0, CPU (onnxruntime) — no native binary, GraphX-compatible.
 ocr = ["rapidocr-onnxruntime>=1.3"]
 

@@ -59,7 +59,7 @@ BLACK = _text(b"0 g", 50, 100)  # the field: black "Name Here", 24 pt, baseline 
 
 
 def _detect(data: bytes):
-    blocks, _ = processing.detect_blocks(data, enable_ocr=False)
+    blocks, _ = processing.detect_blocks(data)
     return blocks
 
 

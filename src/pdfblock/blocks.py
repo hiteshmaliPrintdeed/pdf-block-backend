@@ -20,7 +20,7 @@ import logging
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import analysis, imageio, inpaint, shadows
+from . import analysis, classify, imageio, inpaint, shadows
 from .analysis import GlyphRun
 from .contracts import DetectedBlock, PageBox, ProtectedRegion
 
@@ -93,14 +93,15 @@ def _write_container(pdf, owner, instr) -> None:
 
 def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedBlock],
                    pages: list[PageBox], keep_glyphs: set | None = None,
-                   keep_dos: set | None = None) -> int:
+                   keep_dos: set | None = None, pictures: dict[tuple, set[int]] | None = None) -> int:
     """Remove the glyphs of each removable block from the content streams that draw them, per glyph and
     per container (page or nested form). A clip group whose every glyph is removed is dropped whole
     (so its clipped image paint stops); a partly-removed show-op is split to preserve advancement.
 
     ``keep_glyphs`` ((path, op_index, glyph_index)) and ``keep_dos`` ((page, page Do index)) are artwork
     another block keeps — a text copy or stencil left in place as a possible/dismissed shadow — that
-    lies inside a removed block's band and must survive it."""
+    lies inside a removed block's band and must survive it. ``pictures`` (path → ``Do`` op indices) are
+    image paints to drop."""
     keep_glyphs = keep_glyphs or set()
     keep_dos = keep_dos or set()
     # all glyph runs grouped by (path, op_index) — the full glyph set of each show-op
@@ -121,7 +122,7 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
     # form_text: drop the single page-level `Do /FmN` that paints the block's solo-form stencil. Only the
     # confirmed placement is removed (its exact op index on the page), never a form shared with other art
     # (form_stencil_for_block requires form_solo), so this is a lossless copy-on-write of that one op.
-    op_drops_by_path: dict[tuple, set[int]] = {}
+    op_drops_by_path: dict[tuple, set[int]] = {p: set(ops) for p, ops in (pictures or {}).items()}
     for b in removable:
         if b.text_class != "form_text":
             continue
@@ -162,7 +163,7 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
         for idx, (operands, op) in enumerate(instr):
             if idx in op_drops:
                 removed_total += 1
-                continue  # a confirmed form-stencil Do op → drop this one placement
+                continue  # a confirmed form-stencil or picture Do op → drop this one placement
             if any(q <= idx <= qc for (q, qc) in ranges):
                 removed_total += 1
                 continue
@@ -177,6 +178,52 @@ def _apply_removal(pdf, structure: analysis.Structure, removable: list[DetectedB
             out.append((operands, op))
         _write_container(pdf, owner, out)
     return removed_total
+
+
+# ── pictures ────────────────────────────────────────────────────────────────
+_PICTURE_TOL_PT = 1.0       # a picture field and the image it stands for agree within this on every side
+
+
+def _picture_paint(structure: analysis.Structure, b: DetectedBlock, page_h: float):
+    """(image paint a picture field stands for or None, why it can't be taken out of the artwork or "")."""
+    rect = analysis.block_rect_dev(b, page_h)
+    same = [ip for ip in structure.image_paints if ip.page == b.page
+            and max(abs(a - c) for a, c in zip(ip.device_rect, rect)) <= _PICTURE_TOL_PT]
+    if not same:
+        # only a picture found in the artwork must be there; a field staff drew may lie anywhere
+        return None, ("the picture could not be found in the artwork"
+                      if classify.DETECTED_PICTURE in b.issues else "")
+    ip = max(same, key=lambda i: i.paint_order)
+    if sum(1 for o in structure.image_paints if o.path[-1][:2] == ip.path[-1][:2]
+           and o.op_index == ip.op_index) > 1:
+        return None, "the picture is drawn in several places at once"
+    if any(g.path == ip.path and ip.op_index in g.paint_op_indices for g in structure.clip_groups):
+        return None, "the picture fills text"
+    return ip, ""
+
+
+ARTWORK_BENEATH = "artwork_beneath"     # issue on a switched-on picture: taking it out uncovered other artwork
+_PLAIN_MAX_SPREAD = 6.0                 # mean difference from the area's usual colour that still counts as plain
+
+
+def _note_artwork_beneath(pdf_bytes: bytes, pictures: list[DetectedBlock]) -> None:
+    """Tell staff when something shows where a picture was taken out (a photo, or an older logo it covered):
+    it stays visible around a customer's picture that is smaller or has transparent parts."""
+    import numpy as np
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        pages: dict[int, "np.ndarray"] = {}
+        for b in pictures:
+            if b.page not in pages:
+                pages[b.page] = np.asarray(doc[b.page].render(scale=1).to_pil().convert("RGB"), dtype=np.float32)
+            r = b.origin_rect or b.rect
+            area = pages[b.page][int(max(r.y, 0)) + 1:int(r.y + r.h) - 1, int(max(r.x, 0)) + 1:int(r.x + r.w) - 1]
+            if area.size and float(np.abs(area - np.median(area, axis=(0, 1))).mean()) > _PLAIN_MAX_SPREAD:
+                b.issues.append(ARTWORK_BENEATH)
+    finally:
+        doc.close()
 
 
 # ── protected regions → device rects ────────────────────────────────────────
@@ -215,6 +262,9 @@ def clean_placeholders(
     own colour space (:mod:`inpaint`). Blocks that cannot be cleaned safely (unsupported image, protected
     overlap, outlined text, no structure) are left and flagged ``requires_review``.
 
+    An exported picture field takes its picture out of the artwork, and nothing else: text printed over it
+    stays.
+
     Mutates ``blocks`` in place (``text_class``, ``cleanup``, ``cleanup_confidence``, ``requires_review``,
     ``review_reasons``). Returns (pdf_bytes, warnings).
     """
@@ -222,7 +272,9 @@ def clean_placeholders(
     warnings: list[str] = []
     structure = structure or analysis.analyze_structure(pdf_bytes)
 
-    exported = [b for b in blocks if b.exported]
+    clear_cleanup_review(blocks)
+    pictures = [b for b in blocks if b.exported and b.kind == "image"]
+    exported = [b for b in blocks if b.exported and b.kind == "text"]
     # absorbed baked shadows of exported fields: erased at their own origin_rect (structurally only —
     # the parent's own cleanup covers any baked raster residue under it)
     shadow_ids = shadows.shadow_cleanup_ids(blocks)
@@ -239,14 +291,22 @@ def clean_placeholders(
         if b.text_class not in _STRUCTURAL:
             log.info("baked shadow %s (%s) is not structurally removable; left in the artwork",
                      b.name, b.text_class)
+    picture_ops: dict[tuple, set[int]] = {}
+    for b in pictures:
+        ip, problem = _picture_paint(structure, b, pages[b.page].height_pt if b.page < len(pages) else 0.0)
+        if problem:
+            _flag(b, problem)
+        elif ip is not None:
+            picture_ops.setdefault(ip.path, set()).add(ip.op_index)
+            b.cleanup = "remove"
     mid = pdf_bytes
-    if removable:
+    if removable or picture_ops:
         removing_ids = {b.id for b in removable}
         keep_glyphs = shadows.kept_copy_glyphs(structure, blocks, removing_ids, pages)
         keep_dos = shadows.kept_stencil_dos(structure, blocks, removing_ids, pages)
         pdf = pikepdf.open(io.BytesIO(pdf_bytes))
         try:
-            _apply_removal(pdf, structure, removable, pages, keep_glyphs, keep_dos)
+            _apply_removal(pdf, structure, removable, pages, keep_glyphs, keep_dos, picture_ops)
             buf = io.BytesIO()
             pdf.save(buf)
             mid = buf.getvalue()
@@ -258,10 +318,7 @@ def clean_placeholders(
     # outlined text is not auto-removed (risky) → review
     for b in exported:
         if b.text_class == "outlined_text":
-            b.requires_review = True
-            b.cleanup = "flag"
-            if "outlined_text_review" not in b.review_reasons:
-                b.review_reasons.append("outlined_text_review")
+            _flag(b, "outlined_text_review")
 
     # ── phase 2: glyph-level inpainting of baked residual ───────────────────
     # candidates: anything baked (raster) plus removed clip/vector text that may have a baked copy.
@@ -302,7 +359,9 @@ def clean_placeholders(
                     # no baked ink in any layer → structural removal already cleaned it (pure clip);
                     # a raster_text block with nothing to clean means detection found no live text to
                     # remove and no baked copy either — leave it, but note it for review.
-                    if b.text_class in _RASTER and structure2.image_covering(b.page, rect_dev) is None:
+                    if b.source == "ocr":      # the words were read from a picture: they are still there
+                        _flag(b, _BAKED_IN)
+                    elif b.text_class in _RASTER and structure2.image_covering(b.page, rect_dev) is None:
                         _flag(b, "no covering image to repair")
                     continue
                 key = (b.page, ip.objgen, ip.op_index, ip.name)
@@ -333,6 +392,9 @@ def clean_placeholders(
                         b.cleanup = "inpaint" if b.text_class in _RASTER else "remove+inpaint"
                         b.cleanup_confidence = round(r.confidence, 2)
                         repaired_ct += 1
+                    elif b.source == "ocr" and r.mask_px == 0:
+                        _flag(b, _BAKED_IN)
+                        review_ct += 1
                     elif r.reason.startswith("clean") or "no ink" in r.reason or "no residual" in r.reason:
                         # structural removal was sufficient (pure clip text) — nothing baked to repair
                         pass
@@ -347,7 +409,10 @@ def clean_placeholders(
         finally:
             pdf2.close()
 
-    flagged = [b for b in exported if b.requires_review]
+    taken_out = [b for b in pictures if b.cleanup == "remove"]
+    if taken_out:
+        _note_artwork_beneath(final, taken_out)
+    flagged = [b for b in exported + pictures if b.requires_review]
     if flagged:
         warnings.append(
             f"{len(flagged)} block(s) flagged for manual review — the artwork behind them could not be "
@@ -355,6 +420,25 @@ def clean_placeholders(
             + ", ".join(b.name for b in flagged[:12])
         )
     return final, warnings
+
+
+_BAKED_IN = "the old text could not be erased from the picture"
+# review reasons that come from classifying a block, not from cleaning it
+_ROLE_REASONS = {"uncertain_brand_vs_field", "unassociated_stencil", shadows.REVIEW_REASON}
+
+
+def clear_cleanup_review(blocks: list[DetectedBlock]) -> None:
+    """Forget what an earlier cleanup flagged; the next one decides again. Without this a field that was
+    switched off, or cleaned by other means since, would stop the export for ever."""
+    for b in blocks:
+        if ARTWORK_BENEATH in b.issues:
+            b.issues.remove(ARTWORK_BENEATH)
+        if "cleanup_review" not in b.issues:
+            continue
+        b.issues.remove("cleanup_review")
+        b.review_reasons = [r for r in b.review_reasons if r in _ROLE_REASONS]
+        b.requires_review = b.content_role == "manual_review" or shadows.REVIEW_REASON in b.review_reasons
+        b.cleanup, b.cleanup_confidence = None, 1.0
 
 
 def _flag(b: DetectedBlock, reason: str) -> None:

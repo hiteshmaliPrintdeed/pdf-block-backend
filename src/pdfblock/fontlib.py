@@ -9,7 +9,7 @@ import uuid
 
 from fontTools.ttLib import TTCollection
 
-from . import fontresolve, jobstore, storage
+from . import fontmatch, fontresolve, jobstore, storage
 from .contracts import FontAsset
 from .fonts import InvalidFont, normalize_font, validate_stored_font
 
@@ -70,6 +70,18 @@ def add_missing(files: dict[str, bytes]) -> list[str]:
             log.warning("package font %s not usable", name, exc_info=True)
             warnings.append(f"the font file {name} could not be used; upload the font separately")
     return warnings
+
+
+_widths: dict[str, fontmatch.Widths] = {}      # by font id; a stored font never changes
+
+
+def widths() -> dict[str, fontmatch.Widths]:
+    """Letter widths of every usable library font by PostScript name, for :func:`fontmatch.identify`."""
+    fonts = [f for f in jobstore.list_fonts() if f.valid]
+    for f in fonts:
+        if f.id not in _widths:
+            _widths[f.id] = fontmatch.file_widths(storage.get_bytes(f.key))
+    return {f.postscript_name or f"{f.family}-{f.style}": _widths[f.id] for f in fonts}
 
 
 def lookup(postscript_name: str, _family: str, _style: str) -> bytes | None:

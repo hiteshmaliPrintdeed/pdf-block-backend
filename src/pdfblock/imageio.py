@@ -7,7 +7,7 @@ To make that safe this module:
 - decodes an image XObject to a NumPy ``uint8`` array through ``pikepdf.PdfImage`` (which applies any
   ``/Decode`` and colour interpretation), keeping CMYK as 4 channels;
 - restricts editing to a **supported matrix** — 8-bit DeviceGray/RGB/CMYK and ICCBased (N∈{1,3,4}),
-  no ``/Mask``, standard ``/Decode`` — and routes anything else (JPXDecode, JBIG2, 16-bit, Indexed,
+  no ``/Mask``, standard (or, for CMYK, fully inverted) ``/Decode`` — and routes anything else (JPXDecode, JBIG2, 16-bit, Indexed,
   unusual ``/Decode``) to manual review rather than risk a wrong edit;
 - runs a **no-edit round-trip gate**: decode → re-encode unchanged as FlateDecode → re-decode and
   assert the pixels are identical, so an image whose colour would shift on re-encode is rejected before
@@ -78,7 +78,9 @@ def _resolved_cs(xobj) -> Optional[str]:
 
 
 def _standard_decode(xobj, channels: int) -> bool:
-    """True when /Decode is absent or the identity [0 1 0 1 ...] (anything else risks inversion)."""
+    """True when /Decode is absent, the identity [0 1 0 1 ...], or the fully inverted [1 0 1 0 ...] that
+    Adobe-style CMYK JPEGs carry. Which way round the samples are is settled by rendering before any edit
+    (``inpaint._calibrate_invert``)."""
     dec = xobj.get("/Decode")
     if dec is None:
         return True
@@ -86,7 +88,7 @@ def _standard_decode(xobj, channels: int) -> bool:
         vals = [float(v) for v in dec]
     except Exception:
         return False
-    return vals == [0.0, 1.0] * channels
+    return vals == [0.0, 1.0] * channels or (channels == 4 and vals == [1.0, 0.0] * channels)
 
 
 def support_reason(xobj) -> Optional[str]:

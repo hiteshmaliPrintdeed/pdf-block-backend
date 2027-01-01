@@ -26,12 +26,13 @@ log = logging.getLogger(__name__)
 
 # ── thresholds (calibrated on the corpus during verification, not guessed finally) ──
 _BRAND_HIGH = 0.75     # ≥ ⇒ confidently a brand wordmark/logo → protected, not editable
-_BRAND_LOW = 0.50      # [_BRAND_LOW, _BRAND_HIGH) ⇒ uncertain → preserve + requires_review (staff confirm)
 _STENCIL_OVERLAP = 0.5  # image∩text / min-area for an image block to be a text block's baked rendering
 _ISOLATION_FACTOR = 2.0  # a text block whose nearest-neighbour gap exceeds this × its height is "isolated"
 # issue tag on an image block pass 1 found to be a text block's own stencil — resolved by
 # shadows.attach_shadows (a drop shadow is kept and paired; anything else is dropped as before)
 STENCIL_CANDIDATE = "stencil_over_text"
+# issue tag on a picture found in the artwork: it stays there until staff switch the field on
+DETECTED_PICTURE = "review_image"
 
 # customer-field signals — presence of any means the text is a real field, not branding
 _RE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
@@ -165,8 +166,9 @@ def classify_document(
                 stencil = ip
                 break
         if stencil is None:
-            # not a stencil → a genuine replaceable picture
+            # not a stencil → a genuine picture; whether a customer may replace it is for staff to say
             _set_role(b, "dynamic_image", 0.6, editable=True, protected=False)
+            b.exported = False
             continue
         # geometric signal: the stencil overlaps a real text block → it is that text's rendering
         over_text = any(
@@ -216,9 +218,9 @@ def classify_document(
         if short and score >= _BRAND_HIGH:
             _set_role(b, "brand_wordmark", score, editable=False, protected=True)
         else:
-            # a longer isolated baked line — could be a tagline/brand or a dealer name; let staff confirm
-            _set_role(b, "manual_review", max(score, _BRAND_LOW), editable=False, protected=True,
-                      review=True, reason="uncertain_brand_vs_field")
+            # a longer isolated baked line — could be a tagline or a dealer name; text read from a picture
+            # is never exported on its own, so staff decide by switching it on
+            _set_role(b, "dynamic_text", 0.5, editable=True, protected=False)
 
     # any remaining image block already got dynamic_image above; nothing else to do
     return kept

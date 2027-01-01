@@ -37,6 +37,8 @@ from typing import Optional
 
 import pikepdf
 
+from . import fontmatch
+
 log = logging.getLogger(__name__)
 
 # A container path identifies one *invocation* of a content stream: (("page", pidx),) for the page, or
@@ -174,6 +176,7 @@ class Structure:
     image_paints: list[ImagePaint] = field(default_factory=list)
     outlined_runs: list[OutlinedRun] = field(default_factory=list)
     containers: dict = field(default_factory=dict)   # path -> ContainerInfo
+    base_fonts: dict = field(default_factory=dict)   # (path, font resource name) -> BaseFont
 
     def glyphs_for_page(self, page: int) -> list[GlyphRun]:
         return [g for g in self.glyph_runs if g.page == page]
@@ -257,6 +260,11 @@ class _FontMetrics:
                     self.widths[fc + i] = float(w)
             except Exception:
                 pass
+        if not self.widths:
+            encoding = font.get("/Encoding")
+            if isinstance(encoding, pikepdf.Dictionary):
+                encoding = encoding.get("/BaseEncoding")
+            self.widths = fontmatch.code_widths(str(font.get("/BaseFont", "")), str(encoding or ""))
 
     def _parse_cid_widths(self, w):
         if w is None:
@@ -549,6 +557,8 @@ class _Walker:
             if name not in font_cache:
                 fobj = _resource(resources, "/Font", name) or _resource(self.page_resources, "/Font", name)
                 font_cache[name] = _FontMetrics(fobj) if fobj is not None else _FontMetrics(pikepdf.Dictionary())
+                if fobj is not None and fobj.get("/BaseFont") is not None:
+                    self.st.base_fonts[(path, name)] = str(fobj.get("/BaseFont"))
             return font_cache[name]
 
         def flush_outlined(end_idx: int):
@@ -899,14 +909,21 @@ def block_rect_dev(block, page_height: float) -> tuple:
     return (llx, lly, urx, ury)
 
 
+def _rects_dev(block, page_height: float) -> list[tuple]:
+    """The block's origin rect, then the boxes of the rest of its text (a detail broken across lines)."""
+    extra = [(r.x, page_height - (r.y + r.h), r.x + r.w, page_height - r.y)
+             for r in getattr(block, "extra_origin_rects", None) or []]
+    return [block_rect_dev(block, page_height), *extra]
+
+
 def glyphs_in_block(structure: Structure, block, page_height: float, pad: float = 1.0) -> list[GlyphRun]:
-    """Glyph runs whose glyph box overlaps the block's origin rect (the ones cleanup owns).
+    """Glyph runs whose glyph box overlaps one of the block's origin rects (the ones cleanup owns).
 
     Box overlap (not just the baseline origin) is used so an edge glyph whose pen origin sits a hair
     outside the detected rect — the first letter of a line, typically — is still matched and removed;
     missing it leaves a stray clip that keeps painting one orphan letter. The vertical overlap still
     separates lines, so a neighbouring block on another line is not pulled in."""
-    llx, lly, urx, ury = block_rect_dev(block, page_height)
+    rects = _rects_dev(block, page_height)
     out = []
     for g in structure.glyphs_for_page(block.page):
         gx0, gy0, gx1, gy1 = g.bbox
@@ -914,7 +931,8 @@ def glyphs_in_block(structure: Structure, block, page_height: float, pad: float 
         # horizontal: box overlap, so an edge glyph (first/last of a line) whose pen origin sits a hair
         # outside the rect is still caught. vertical: the glyph's CENTRE must be in the band, so a tall
         # ascender/descender does not pull in a glyph that really belongs to the line above or below.
-        if gx1 >= llx - pad and gx0 <= urx + pad and lly - pad <= gcy <= ury + pad:
+        if any(gx1 >= llx - pad and gx0 <= urx + pad and lly - pad <= gcy <= ury + pad
+               for llx, lly, urx, ury in rects):
             out.append(g)
     return out
 

@@ -25,8 +25,7 @@ class Settings(BaseSettings):
     preview_dpi: int = 150
     max_upload_bytes: int = 209_715_200  # 200 MiB
 
-    # OCR fallback for rasterized text (optional extra; runs only on flagged pages)
-    ocr_enabled: bool = True
+    # reading text inside pictures (optional extra; runs only when staff ask for it on a document)
     ocr_dpi: int = 220
     ocr_min_confidence: float = 0.4
 
